@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 use mars_ssh::{
     askpass::{self, PromptKind},
+    credentials::{Login, Scope, Vault},
     echo::Draft,
     layout::{self, Axis, Layout, PaneId},
     profiles::{AuthMethod, Profile},
@@ -14,13 +15,10 @@ use mars_ssh::{
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-const INK: Color32 = Color32::from_rgb(0xF3, 0xED, 0xE3);
-const SOFT: Color32 = Color32::from_rgb(0xBE, 0xB6, 0xA9);
-const MINT: Color32 = Color32::from_rgb(0xEF, 0xB4, 0x8C);
-const HAZE: Color32 = Color32::from_rgb(0x39, 0x36, 0x33);
-const PANEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x1B);
-const TERM: Color32 = Color32::from_rgb(0x17, 0x17, 0x16);
-const ONLINE: Color32 = Color32::from_rgb(0x98, 0xBE, 0x88);
+use mars_ssh::layout::{
+    ACCENT as MINT, BG as TERM, BORDER as HAZE, CONNECTED as ONLINE, MUTED as SOFT, PANEL,
+    TEXT as INK,
+};
 
 fn main() -> eframe::Result<()> {
     if let Some(ok) = askpass::run_if_requested() {
@@ -92,6 +90,7 @@ struct AuthForm {
 
 struct Pane {
     authentication: Option<AuthForm>,
+    login: Login,
     form: Form,
     target: Option<SshTarget>,
     session: Option<Session>,
@@ -120,6 +119,7 @@ impl Pane {
     fn new() -> Self {
         Self {
             authentication: None,
+            login: Login::default(),
             form: Form::default(),
             target: None,
             session: None,
@@ -150,6 +150,7 @@ impl Pane {
         self.demonstrated = false;
         self.title = "New connection".into();
         self.form = Form::from_profile(p);
+        self.login.scope = Scope::from_profile(p);
     }
     fn start_demo(&mut self, ctx: &Context) {
         if self.session.is_some() {
@@ -171,6 +172,13 @@ impl Pane {
         match self.form.profile() {
             Ok(p) => {
                 self.reconnect.cancel();
+                // The askpass text omits the port. Never let a modified form
+                // retain the saved slot of a different endpoint.
+                if let Some(scope) = &self.login.scope
+                    && !Scope::from_profile(&p).is_some_and(|s| s.same_endpoint(scope))
+                {
+                    self.login = Login::default();
+                }
                 self.title = p.alias.clone();
                 self.profile_alias = Some(p.alias);
                 self.target = Some(SshTarget {
@@ -278,6 +286,7 @@ impl Pane {
     }
 
     fn reset_terminal(&mut self) {
+        self.login.reset();
         self.authentication = None;
         self.terminal = Terminal::new(self.cols, self.rows);
         self.drop_draft();
@@ -331,6 +340,7 @@ impl Pane {
         }
     }
     fn stop(&mut self) {
+        self.login.reset();
         self.authentication = None;
         self.reconnect.cancel();
         self.session = None;
@@ -340,6 +350,7 @@ impl Pane {
         self.details = None;
     }
     fn terminal_fault(&mut self, e: String, now: Instant) {
+        self.login.reset();
         self.authentication = None;
         self.session = None;
         let password_attempt = self.retrying
@@ -355,7 +366,19 @@ impl Pane {
         self.status = "CONNECTION LOST".into();
         self.details = Some(e);
     }
-    fn tick(&mut self, ctx: &Context, now: Instant, frame_budget: Duration) {
+    fn show_prompt(&mut self, prompt: askpass::Prompt) {
+        self.authentication = Some(AuthForm {
+            prompt,
+            answer: Zeroizing::new(String::with_capacity(askpass::MAX_ANSWER)),
+            focus: true,
+        });
+        self.status = "SIGN-IN REQUIRED".into();
+    }
+
+    fn tick(&mut self, ctx: &Context, now: Instant, frame_budget: Duration, vault: &mut Vault) {
+        if let Some(prompt) = self.login.poll() {
+            self.show_prompt(prompt);
+        }
         let deadline = Instant::now() + frame_budget;
         for event_index in 0..96 {
             if event_index > 0 && Instant::now() >= deadline {
@@ -378,12 +401,10 @@ impl Pane {
                     }
                 }
                 SessionEvent::AuthenticationPrompt(prompt) => {
-                    self.authentication = Some(AuthForm {
-                        prompt,
-                        answer: Zeroizing::new(String::with_capacity(askpass::MAX_ANSWER)),
-                        focus: true,
-                    });
-                    self.status = "SIGN-IN REQUIRED".into();
+                    if let Some(prompt) = self.login.request(prompt, vault) {
+                        self.show_prompt(prompt);
+                    }
+                    break;
                 }
                 SessionEvent::Authenticated => {
                     self.authentication = None;
@@ -393,8 +414,13 @@ impl Pane {
                     self.authenticated = true;
                     self.reconnect.connected();
                     self.status = "CONNECTED".into();
+                    // Let the app commit a successful manual password even if
+                    // the peer closes the shell in this same event batch.
+                    ctx.request_repaint();
+                    break;
                 }
                 SessionEvent::Exited(code) => {
+                    self.login.reset();
                     self.authentication = None;
                     self.session = None;
                     self.drop_draft();
@@ -464,16 +490,23 @@ impl Pane {
         let mut submit = false;
         let mut cancel =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
-        egui::Modal::new(egui::Id::new(("ssh-auth-modal", id))).show(ctx, |ui| {
+        let frame = egui::Frame::popup(&ctx.style())
+            .inner_margin(20)
+            .corner_radius(6);
+        let dialog = egui::Modal::new(egui::Id::new(("ssh-auth-modal", id))).frame(frame);
+        dialog.show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 70.).clamp(100., 430.);
             ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 9.;
+            ui.spacing_mut().interact_size.y = 34.;
+            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, HAZE);
             let heading = match auth_kind {
                 PromptKind::Secret => "SSH sign-in",
                 PromptKind::HostKey => "Verify server key",
                 PromptKind::Confirm => "Confirm SSH request",
             };
-            ui.heading(heading);
-            ui.label(RichText::new(&self.title).color(MINT));
+            ui.heading(RichText::new(heading).size(21.));
+            ui.label(RichText::new(&self.title).monospace().size(15.).color(MINT));
             egui::ScrollArea::vertical()
                 .max_height(110.)
                 .show(ui, |ui| {
@@ -503,6 +536,8 @@ impl Pane {
                 let mut out = egui::TextEdit::singleline(&mut *form.answer)
                     .id(edit_id)
                     .password(true)
+                    .font(FontId::proportional(16.))
+                    .margin(egui::Margin::symmetric(10, 7))
                     .hint_text("Password or code")
                     .desired_width(width)
                     .show(ui);
@@ -519,10 +554,25 @@ impl Pane {
                         RichText::new("Use a single line of up to 900 bytes.").color(layout::ERROR),
                     );
                 }
-                ui.label(RichText::new("Not saved or sent to the terminal.").color(SOFT));
+                if let Some(message) = self.login.message {
+                    ui.label(RichText::new(message).color(layout::ERROR));
+                }
+                let hint = if self.login.is_password(&form.prompt) {
+                    "A successful password will be saved in the system keyring if available."
+                } else {
+                    "This answer is not saved or sent to the terminal."
+                };
+                ui.label(RichText::new(hint).color(SOFT));
                 ui.horizontal(|ui| {
                     let click = ui
-                        .add_enabled(!rejected && valid, egui::Button::new("Continue"))
+                        .add_enabled(
+                            !rejected && valid,
+                            egui::Button::new(
+                                RichText::new("Continue").color(layout::ON_ACCENT).size(15.),
+                            )
+                            .fill(MINT)
+                            .min_size(vec2(96., 34.)),
+                        )
                         .clicked();
                     submit = !rejected && valid && (entered || click);
                     cancel |= ui.button("Cancel").clicked();
@@ -552,6 +602,7 @@ impl Pane {
             if cancel {
                 self.stop();
             } else if let Some(AuthForm { prompt, answer, .. }) = self.authentication.take() {
+                self.login.entered(&prompt, &answer);
                 prompt.submit(if auth_kind == PromptKind::Secret {
                     answer
                 } else {
@@ -645,10 +696,11 @@ impl Pane {
             pos2(rect.max.x, (rect.min.y + 35.0).min(rect.max.y)),
         );
         ui.painter().rect_filled(header, 4.0, PANEL);
-        if active {
+        let emphasis = motion::highlight(&ctx, ("pane-underline", id), active);
+        if emphasis > 0. {
             ui.painter().line_segment(
                 [header.left_bottom(), header.right_bottom()],
-                egui::Stroke::new(1.0_f32, MINT.gamma_multiply(0.6)),
+                egui::Stroke::new(1.5_f32, MINT.gamma_multiply(0.8 * emphasis)),
             );
         }
         let header = header.shrink2(vec2(8.0, 2.0));
@@ -661,20 +713,23 @@ impl Pane {
                     let title = format!("{id:02}  {}", self.title);
                     let reserve = if compact { 43. } else { 230. };
                     let max_title = (header.width() - reserve).clamp(16., 300.);
-                    let title_size = ui
-                        .fonts_mut(|f| {
-                            f.layout_no_wrap(title.clone(), FontId::proportional(14.), INK)
-                                .size()
-                                .x
-                                + 13.
-                        })
+                    let font = FontId::monospace(14.);
+                    let text_width = ui
+                        .painter()
+                        .layout_no_wrap(title.clone(), font.clone(), INK)
+                        .size()
+                        .x;
+                    let title_size = (text_width.ceil() + ui.spacing().button_padding.x * 2. + 2.)
                         .min(max_title);
                     let drag_handle = ui
                         .add_sized(
                             [title_size, 24.],
-                            egui::Button::selectable(active, RichText::new(&title).color(INK))
-                                .sense(Sense::click_and_drag())
-                                .truncate(),
+                            egui::Button::selectable(
+                                active,
+                                RichText::new(&title).font(font).color(INK),
+                            )
+                            .sense(Sense::click_and_drag())
+                            .truncate(),
                         )
                         .on_hover_text(title);
                     if shell::drag_header(drag_handle, id).clicked() {
@@ -1036,6 +1091,8 @@ struct Form {
     identity: String,
     group: Option<String>,
     auth: AuthMethod,
+    password: Zeroizing<String>,
+    password_invalid: bool,
 }
 
 impl Form {
@@ -1052,8 +1109,27 @@ impl Form {
                 .unwrap_or_default(),
             group: p.group.clone(),
             auth: p.auth,
+            password: Zeroizing::new(String::with_capacity(askpass::MAX_ANSWER)),
+            password_invalid: false,
         }
     }
+
+    fn edited_profile(&self) -> Result<Profile, String> {
+        let mut profile = self.profile()?;
+        if self.auth == AuthMethod::Password {
+            if self.password_invalid || !askpass::valid_answer(&self.password) {
+                return Err("Use a single-line password of up to 900 bytes.".into());
+            }
+            if !self.password.is_empty() {
+                if Scope::from_profile(&profile).is_none() {
+                    return Err("Enter the SSH username to save a password.".into());
+                }
+                profile.renew_credential()?;
+            }
+        }
+        Ok(profile)
+    }
+
     fn profile(&self) -> Result<Profile, String> {
         fn nonblank(s: &str) -> Option<&str> {
             let s = s.trim();
@@ -1117,6 +1193,7 @@ impl Form {
             identity,
             group: self.group.clone(),
             auth: self.auth,
+            credential_id: None,
             starred: false,
             last_connected: None,
         })

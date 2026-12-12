@@ -1,9 +1,9 @@
-//! User-saved connection metadata. Credentials remain with the system SSH client.
+//! User-saved connection metadata. Password values belong solely to Secret Service.
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,10 @@ pub struct Profile {
     pub identity: Option<PathBuf>,
     #[serde(default)]
     pub auth: AuthMethod,
+    /// Opaque per-profile credential slot, never the password or its hash.
+    /// Old files and profiles that have never had a password need no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
     pub group: Option<String>,
     #[serde(default)]
     pub starred: bool,
@@ -47,6 +51,15 @@ pub struct Profiles {
 }
 
 impl Profile {
+    pub fn renew_credential(&mut self) -> Result<(), String> {
+        let mut bytes = [0u8; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut bytes))
+            .map_err(|_| "Cannot create a secure keyring identifier.")?;
+        self.credential_id = Some(format!("{:032x}", u128::from_be_bytes(bytes)));
+        Ok(())
+    }
+
     fn validate(&self, groups: &[String]) -> Result<(), String> {
         if self.alias.trim().is_empty()
             || self.alias != self.alias.trim()
@@ -80,6 +93,15 @@ impl Profile {
             return Err(
                 "Invalid SSH profile. Use a host or alias, not a URL or credentials.".into(),
             );
+        }
+        if let Some(id) = &self.credential_id
+            && (self.auth != AuthMethod::Password
+                || id.len() != 32
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        {
+            return Err("Invalid password profile identifier.".into());
         }
         match self.auth {
             AuthMethod::Key if self.identity.is_none() => Err("Choose a private key file.".into()),
@@ -124,6 +146,17 @@ impl Profiles {
         }
         if let Some(old_alias) = original_alias {
             let old = self.get_mut(old_alias).ok_or("Host no longer exists.")?;
+            // Renaming a host must not lose the secret. Changing endpoint,
+            // mode or explicitly replacing a password must never revive it.
+            if profile.credential_id.is_none()
+                && let (Some(a), Some(b)) = (
+                    crate::credentials::Scope::from_profile(old),
+                    crate::credentials::Scope::from_profile(&profile),
+                )
+                && a.same_endpoint(&b)
+            {
+                profile.credential_id.clone_from(&old.credential_id);
+            }
             // Edits can race star/authentication events while a form is open.
             profile.starred = old.starred;
             profile.last_connected = old.last_connected;
@@ -214,7 +247,13 @@ impl Profiles {
             }
         }
         names.clear();
+        let mut slots = HashSet::new();
         for profile in &self.profiles {
+            if let Some(id) = &profile.credential_id
+                && !slots.insert(id)
+            {
+                return Err("Duplicate password profile identifier.".into());
+            }
             profile.validate(&self.groups)?;
             if !names.insert(&profile.alias) {
                 return Err("Duplicate host aliases in profiles.toml.".into());

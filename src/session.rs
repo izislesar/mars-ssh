@@ -111,7 +111,7 @@ fn ssh_command(
     ]);
     cmd.arg(&control.path);
     // Never auto-accept a new host key on reconnect. A password reconnect
-    // opens a fresh prompt; this layer never stores or replays it.
+    // uses the same protected askpass path as an initial connection.
     if retry {
         cmd.args(["-o", "StrictHostKeyChecking=yes"]);
         if target.auth != AuthMethod::Password {
@@ -158,6 +158,10 @@ fn ssh_command(
             if target.identity.is_some() {
                 return Err("Password sign-in cannot specify a key file.".into());
             }
+            // Scope saved credentials to the direct destination. SSH config
+            // could otherwise redirect an alias or port, change trust files
+            // or send a jump host's prompts to this same askpass helper.
+            cmd.args(["-F", "none"]);
             if !retry {
                 cmd.args(["-o", "StrictHostKeyChecking=ask"]);
             }
@@ -615,15 +619,19 @@ mod tests {
                 assert_eq!(has("-i"), auth != AuthMethod::Password);
                 assert_eq!(has("/example/key file"), auth != AuthMethod::Password);
                 assert_eq!(has("IdentitiesOnly=yes"), auth == AuthMethod::Key);
+                assert_eq!(has("-F"), auth != AuthMethod::Auto);
+                assert_eq!(
+                    has("StrictHostKeyChecking=ask"),
+                    auth == AuthMethod::Password && !retry
+                );
                 for arg in [
-                    "-F",
                     "IdentityAgent=none",
                     "IdentityFile=none",
                     "CertificateFile=none",
                 ] {
                     assert_eq!(has(arg), auth == AuthMethod::Key, "{arg} in {auth:?}");
                 }
-                if auth == AuthMethod::Key {
+                if auth != AuthMethod::Auto {
                     assert!(
                         cmd.get_argv()
                             .windows(2)
@@ -937,7 +945,36 @@ mod tests {
         let hosts = std::env::var("MARS_TEST_PASSWORD_HOSTS").unwrap();
         let other_hosts = std::env::var("MARS_TEST_PASSWORD_CANCEL_HOSTS").unwrap();
         let helper = PathBuf::from(std::env::var_os("MARS_TEST_PASSWORD_EXE").unwrap());
-        for phase in ["initial", "retry", "changed", "cancel"] {
+        use crate::credentials::{Login, Scope, TestRing};
+        let ring = TestRing::default();
+        let mut p = crate::profiles::Profile {
+            host: "127.0.0.1".into(),
+            user: Some("mars".into()),
+            port: Some(port),
+            auth: AuthMethod::Password,
+            ..Default::default()
+        };
+        p.renew_credential().unwrap();
+        let scope = Scope::from_profile(&p).unwrap();
+        for phase in [
+            "initial",
+            "retry",
+            "changed",
+            "changed_direct",
+            "cancel",
+            "mfa",
+        ] {
+            let mut vault = ring.open();
+            if phase == "initial" || phase == "retry" {
+                let value = if phase == "initial" {
+                    "wrong synthetic"
+                } else {
+                    "fresh synthetic"
+                };
+                vault.store(&scope, Zeroizing::new(value.into()));
+            }
+            let mut login = Login::default();
+            login.scope = Some(scope.clone());
             let retry = matches!(phase, "retry" | "changed");
             let control = Arc::new(Control::create().unwrap());
             let target = SshTarget {
@@ -966,8 +1003,6 @@ mod tests {
             command.get_argv_mut().splice(
                 1..1,
                 [
-                    "-F",
-                    "none",
                     "-o",
                     &hosts,
                     "-o",
@@ -1000,10 +1035,15 @@ mod tests {
                     Instant::now() < deadline,
                     "timed out in {phase}; prompts={prompts:?}"
                 );
+                assert!(login.poll().is_none(), "test keyring lookup failed");
                 match session.poll() {
                     Some(SessionEvent::Output(bytes)) => output.extend(bytes),
                     Some(SessionEvent::AuthenticationPrompt(prompt)) => {
                         prompts.push(prompt.kind);
+                        let Some(prompt) = login.request(prompt, &mut vault) else {
+                            assert!(matches!(phase, "initial" | "retry"));
+                            continue;
+                        };
                         let answer = match prompt.kind {
                             PromptKind::HostKey => {
                                 assert!(prompt.description.contains("SHA256:"));
@@ -1017,20 +1057,31 @@ mod tests {
                             PromptKind::Secret => {
                                 answers += 1;
                                 match (phase, answers) {
-                                    ("initial", 1) => "wrong synthetic",
-                                    ("initial", 2) => "good ß password",
-                                    ("retry", 1) => "fresh synthetic",
+                                    ("initial", 1) => {
+                                        assert!(login.message.unwrap().contains("rejected"));
+                                        "good ß password"
+                                    }
+                                    ("mfa", 1) => {
+                                        assert!(!login.is_password(&prompt));
+                                        "fixture code"
+                                    }
                                     _ => panic!("unexpected password request in {phase}"),
                                 }
                             }
                             PromptKind::Confirm => panic!("unexpected confirmation in {phase}"),
                         };
-                        prompt.submit(Zeroizing::new(answer.into()));
+                        if prompt.kind == PromptKind::HostKey {
+                            let reads = ring.reads.load(std::sync::atomic::Ordering::SeqCst);
+                            assert_eq!(reads, 0, "queried keyring before host verification");
+                        }
+                        let answer = Zeroizing::new(answer.into());
+                        login.entered(&prompt, &answer);
+                        prompt.submit(answer);
                     }
                     Some(SessionEvent::Exited(code)) => {
                         assert_eq!(
                             code,
-                            Some(if retry && phase == "retry" || phase == "initial" {
+                            Some(if matches!(phase, "initial" | "retry" | "mfa") {
                                 0
                             } else {
                                 255
@@ -1050,13 +1101,24 @@ mod tests {
             let output = String::from_utf8_lossy(&output);
             let expected: &[PromptKind] = match phase {
                 "initial" => &[PromptKind::HostKey, PromptKind::Secret, PromptKind::Secret],
-                "retry" => &[PromptKind::Secret],
-                "changed" => &[],
+                "retry" | "mfa" => &[PromptKind::Secret],
+                "changed" | "changed_direct" => &[],
                 "cancel" => &[PromptKind::HostKey],
                 _ => unreachable!(),
             };
             assert_eq!(prompts, expected, "{phase}: {output}");
-            for secret in ["wrong synthetic", "good ß password", "fresh synthetic"] {
+            let reads = ring.reads.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                reads,
+                if phase == "initial" { 1 } else { 2 },
+                "unexpected lookup in {phase}"
+            );
+            for secret in [
+                "wrong synthetic",
+                "good ß password",
+                "fresh synthetic",
+                "fixture code",
+            ] {
                 assert!(!output.contains(secret), "credential echoed in {phase}");
             }
             drop(session);

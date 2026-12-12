@@ -39,6 +39,7 @@ pub enum HostAction {
     Duplicate(String),
     Delete(String),
     Connect(String),
+    Resume(String),
     SplitRight(String),
     SplitBelow(String),
     Keys,
@@ -66,16 +67,41 @@ impl Filter {
 }
 
 fn matches_query(h: &HostRow, query: &str) -> bool {
-    query.is_empty()
-        || [&h.alias, &h.address, &h.user].into_iter().any(|field| {
-            // Most aliases and addresses are already lowercase. Avoid allocating
-            // three lowercase copies on each repaint of a filtered list.
-            if field.is_ascii() && !field.bytes().any(|b| b.is_ascii_uppercase()) {
-                field.contains(query)
-            } else {
-                field.to_lowercase().contains(query)
-            }
-        })
+    // All terms must describe this same host. Numeric terms may be ports
+    // but still match address fragments and numeric aliases.
+    query.split_whitespace().all(|term| {
+        term.parse::<u16>()
+            .is_ok_and(|port| port == h.port.unwrap_or(22))
+            || [&h.alias, &h.address, &h.user, &h.group]
+                .into_iter()
+                .any(|field| {
+                    if field.is_ascii() && !field.bytes().any(|b| b.is_ascii_uppercase()) {
+                        field.contains(term)
+                    } else {
+                        field.to_lowercase().contains(term)
+                    }
+                })
+    })
+}
+
+impl HostRow {
+    fn endpoint(&self) -> String {
+        let mut endpoint = String::new();
+        if !self.user.is_empty() {
+            endpoint.push_str(&self.user);
+            endpoint.push('@');
+        }
+        let port = self.port.filter(|p| *p != 22);
+        if port.is_some() && self.address.contains(':') && !self.address.starts_with('[') {
+            endpoint.push_str(&format!("[{}]", self.address));
+        } else {
+            endpoint.push_str(&self.address);
+        }
+        if let Some(port) = port {
+            endpoint.push_str(&format!(":{port}"));
+        }
+        endpoint
+    }
 }
 
 #[derive(Default)]
@@ -182,7 +208,7 @@ fn last_used(host: &HostRow, now: u64) -> String {
 }
 
 use mars_ssh::layout::{
-    ACCENT, BG, BORDER, CONNECTED, HOVER, MUTED, ON_ACCENT, PANEL, SELECTED, TEXT,
+    ACCENT, BG, BORDER, CONNECTED, HOVER, MUTED, ON_ACCENT, PANEL, SELECTED, STARRED, TEXT,
 };
 
 const ROW: f32 = 52.;
@@ -472,7 +498,7 @@ fn button(
     } else if primary {
         (
             if hover {
-                Color32::from_rgb(0xff, 0xc8, 0xa0)
+                ACCENT.lerp_to_gamma(TEXT, 0.30)
             } else {
                 ACCENT
             },
@@ -523,7 +549,19 @@ fn drag(resp: &Response, h: &HostRow, origin: HostDragOrigin) {
             egui::Order::Tooltip,
             resp.id.with("drag"),
         ));
-        let r = Rect::from_min_size(ptr + vec2(12., 14.), vec2(178., 34.));
+        // Edge docking is the common case: flip the badge rather than
+        // clipping the host name or putting it under the pointer.
+        let viewport = resp.ctx.content_rect().shrink(4.);
+        let size = vec2(178., 34.).min(viewport.size());
+        let gap = vec2(12., 14.);
+        let mut start = ptr + gap;
+        if start.x + size.x > viewport.right() {
+            start.x = ptr.x - size.x - gap.x;
+        }
+        if start.y + size.y > viewport.bottom() {
+            start.y = ptr.y - size.y - gap.y;
+        }
+        let r = Rect::from_min_size(start.clamp(viewport.min, viewport.max - size), size);
         painter.rect_filled(r, 6, SELECTED);
         outline(&painter, r, 6, ACCENT, 1.);
         text(
@@ -538,6 +576,10 @@ fn drag(resp: &Response, h: &HostRow, origin: HostDragOrigin) {
 
 fn host_menu(ui: &mut Ui, h: &HostRow, action: &mut Option<HostAction>) {
     ui.set_min_width(150.);
+    if h.connected && ui.button("Resume session").clicked() {
+        *action = Some(HostAction::Resume(h.id.clone()));
+        ui.close();
+    }
     if ui.button("Edit").clicked() {
         *action = Some(HostAction::Edit(h.id.clone()));
         ui.close();
@@ -572,21 +614,26 @@ fn nav(
     if resp.has_focus() {
         outline(p, r, 6, ACCENT, 2.);
     }
-    icon(p, r.left_center() + vec2(23., 0.), glyph, TEXT);
+    icon(
+        p,
+        r.left_center() + vec2(23., 0.),
+        glyph,
+        if selected { ACCENT } else { MUTED },
+    );
     text(
         p,
         col(r, 50., r.width() - 84.),
         title,
         FontId::proportional(16.),
-        TEXT,
+        if selected { TEXT } else { MUTED },
     );
     if let Some(n) = count {
         p.text(
             r.right_center() - vec2(14., 0.),
             Align2::RIGHT_CENTER,
             n,
-            FontId::proportional(16.),
-            TEXT,
+            FontId::monospace(14.),
+            if selected { ACCENT } else { MUTED },
         );
     }
     resp
@@ -920,7 +967,13 @@ fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
     p.rect_filled(r, 6, PANEL);
     icon(&p, r.left_center() + vec2(23., 0.), Icon::Search, TEXT);
     let has_hint = r.width() >= 410. && query.is_empty();
-    let reserve = if has_hint { 99. } else { 44. };
+    let reserve = if has_hint && r.width() >= 540. {
+        190.
+    } else if has_hint {
+        99.
+    } else {
+        44.
+    };
     // The entire search field acts as one control, including its painted
     // magnifier and keycap. The clear target is independent.
     let field = ui
@@ -939,12 +992,19 @@ fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
             .font(FontId::proportional(16.))
             .hint_text(if r.width() < 350. {
                 "Search"
+            } else if r.width() < 520. {
+                "Search hosts"
             } else {
-                "Search alias, address or user"
+                "Search host, user, group or port"
             })
             .vertical_align(egui::Align::Center),
     );
     let mut changed = response.changed();
+    if response.hovered() {
+        response
+            .clone()
+            .on_hover_text("Ctrl+F or Space F · Combine terms, e.g. production deploy");
+    }
     if (focus || field.clicked()) && ui.is_enabled() {
         response.request_focus();
     }
@@ -963,16 +1023,21 @@ fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
         outline(&p, r, 6, MUTED.gamma_multiply(0.55), 1.);
     }
     if has_hint && query.is_empty() {
-        let k = Rect::from_center_size(r.right_center() - vec2(60., 0.), vec2(82., 26.));
-        p.rect_filled(k, 4, HOVER);
-        outline(&p, k, 4, BORDER, 1.);
-        p.text(
-            k.center(),
-            Align2::CENTER_CENTER,
-            "Space F",
-            FontId::monospace(13.),
-            MUTED,
-        );
+        for (dx, label) in [(60., "Space F"), (150., "Ctrl+F")] {
+            if dx > 100. && r.width() < 540. {
+                continue;
+            }
+            let k = Rect::from_center_size(r.right_center() - vec2(dx, 0.), vec2(82., 26.));
+            p.rect_filled(k, 4, HOVER);
+            outline(&p, k, 4, BORDER, 1.);
+            p.text(
+                k.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(13.),
+                MUTED,
+            );
+        }
     } else if !query.is_empty() {
         let clear = control(
             ui,
@@ -1000,8 +1065,9 @@ fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAct
     p.rect_filled(r, 5, PANEL);
     p.hline(r.x_range(), r.top(), (1., BORDER));
     p.hline(r.x_range(), r.bottom(), (1., BORDER));
-    let compact = r.width() < 745.;
-    let tiny = r.width() < 485.;
+    let can_resume = h.connected && r.width() >= 420.;
+    let compact = r.width() < 745. || (can_resume && r.width() < 930.);
+    let tiny = r.width() < 485. || (can_resume && r.width() < 670.);
     let tight = r.width() < 310.;
     let mut end = r.width() - if tight { 6. } else { 10. };
     let edit_width = if tight {
@@ -1103,22 +1169,54 @@ fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAct
         next(connect_width),
         "Connect",
         (!tiny).then_some(Icon::Enter),
-        true,
+        !can_resume,
         true,
     )
+    .on_hover_text("Open a new session · Enter")
     .clicked()
     {
         action = Some(HostAction::Connect(h.id.clone()));
     }
+    if can_resume
+        && button(
+            ui,
+            next(if tiny { 86. } else { 110. }),
+            "Resume",
+            None,
+            true,
+            true,
+        )
+        .on_hover_text("Return to the open terminal without reconnecting")
+        .clicked()
+    {
+        action = Some(HostAction::Resume(h.id.clone()));
+    }
     if !tight {
         let label = col(r, 13., end - 16.);
-        text(p, label, &h.alias, FontId::monospace(18.), TEXT);
+        let endpoint = h.endpoint();
+        let show_address = label.width() > 108. && !endpoint.is_empty();
+        let center = label.height() * 0.5;
+        let alias = if show_address {
+            band(label, center - 22., 24.)
+        } else {
+            label
+        };
+        text(p, alias, &h.alias, FontId::monospace(17.), TEXT);
+        if show_address {
+            text(
+                p,
+                band(label, center + 2., 20.),
+                &endpoint,
+                FontId::monospace(13.),
+                MUTED,
+            );
+        }
         ui.interact(
             label,
             ui.make_persistent_id("selected-host"),
             Sense::hover(),
         )
-        .on_hover_text(&h.alias);
+        .on_hover_text(format!("{}\n{endpoint}", h.alias));
     }
     action
 }
@@ -1192,7 +1290,7 @@ fn table_row(
         p,
         star.rect.center(),
         Icon::Star(fill),
-        MUTED.lerp_to_gamma(ACCENT, fill.max(over)),
+        MUTED.lerp_to_gamma(STARRED, fill.max(over)),
     );
     if star.clicked() {
         action = Some(HostAction::ToggleStar(host.id.clone()));
@@ -1218,17 +1316,24 @@ fn table_row(
         .enumerate()
     {
         let value = values[i];
-        let font = if matches!(i, 0 | 1 | 3) {
-            FontId::monospace(16.)
-        } else {
-            FontId::proportional(16.)
+        let font = match i {
+            0 => FontId::monospace(16.),
+            1 | 3 => FontId::monospace(15.),
+            _ => FontId::proportional(15.),
+        };
+        let color = match i {
+            5 if host.connected => CONNECTED,
+            0 if selected => ACCENT,
+            0 | 1 => TEXT,
+            _ if selected => TEXT,
+            _ => MUTED,
         };
         text(
             p,
             cell,
             if value.is_empty() { "—" } else { value },
             font,
-            TEXT,
+            color,
         );
     }
     icon(
@@ -1266,6 +1371,142 @@ fn table_row(
 }
 
 impl HostsView {
+    /// Keep a collapsed sidebar's scope visible and independently removable.
+    fn scope_summary(&mut self, ui: &Ui, r: Rect, shown: usize, total: usize) {
+        let scope = match &self.filter {
+            Filter::All => None,
+            Filter::Starred => Some("Starred"),
+            Filter::Recent => Some("Recent"),
+            Filter::Group(name) if name.is_empty() => Some("Ungrouped"),
+            Filter::Group(name) => Some(name.as_str()),
+        };
+        let summary = if self.search.trim().is_empty() && scope.is_none() {
+            format!("{total} total")
+        } else {
+            format!("{shown} / {total}")
+        };
+        let p = ui.painter();
+        let font = FontId::monospace(14.);
+        let w = p
+            .layout_no_wrap(summary.clone(), font.clone(), MUTED)
+            .size()
+            .x
+            .ceil();
+        let offset = if r.width() >= w + if scope.is_some() { 92. } else { 0. } {
+            text(p, col(r, 0., w + 1.), &summary, font, MUTED);
+            w + 16.
+        } else {
+            0.
+        };
+        if let Some(scope) = scope
+            && r.width() - offset > 61.
+        {
+            let width = (p
+                .layout_no_wrap(scope.to_owned(), FontId::proportional(15.), TEXT)
+                .size()
+                .x
+                + 47.)
+                .min(r.width() - offset);
+            let area = col(r, offset, width);
+            let reset = control(ui, area, "remove-host-filter", "Remove host filter", true)
+                .on_hover_text(format!("Remove {scope} filter and keep the search"));
+            let chip = area.shrink2(vec2(0., 6.));
+            p.rect_filled(chip, 6, if reset.hovered() { HOVER } else { SELECTED });
+            if reset.has_focus() {
+                outline(p, chip, 6, ACCENT, 2.);
+            }
+            text(
+                p,
+                col(chip, 11., width - 43.),
+                scope,
+                FontId::proportional(15.),
+                TEXT,
+            );
+            icon(p, chip.right_center() - vec2(16., 0.), Icon::Clear, ACCENT);
+            if reset.clicked() {
+                self.filter = Filter::All;
+                self.last_index = None;
+                self.key_selection = false;
+                reset.surrender_focus();
+            }
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut Ui, area: Rect, first_run: bool) -> Option<HostAction> {
+        let searching = !self.search.trim().is_empty();
+        let (heading, hint, label, width) = if first_run {
+            (
+                "No saved hosts",
+                "Add an SSH address or an alias from your config.",
+                "Add your first host",
+                200.,
+            )
+        } else if searching {
+            (
+                "No matching hosts",
+                "Try another alias, address or user.",
+                "Clear search",
+                156.,
+            )
+        } else {
+            let (title, hint) = match self.filter {
+                Filter::Starred => (
+                    "No starred hosts",
+                    "Select the star next to a host to pin it here.",
+                ),
+                Filter::Recent => (
+                    "No recent connections",
+                    "Hosts appear here after you connect.",
+                ),
+                _ => (
+                    "This group is empty",
+                    "Edit a host to assign it to this group.",
+                ),
+            };
+            (title, hint, "Show all hosts", 166.)
+        };
+        let show_hint = area.height() >= 136. && area.width() >= 380.;
+        let copy_height = if show_hint {
+            78.
+        } else if area.height() >= 92. {
+            44.
+        } else {
+            0.
+        };
+        let top = area.center().y - (copy_height + CONTROL) * 0.5;
+        let centered = |dy| pos2(area.center().x, top + dy);
+        if copy_height > 0. {
+            ui.painter().text(
+                centered(12.),
+                Align2::CENTER_CENTER,
+                heading,
+                FontId::proportional(21.),
+                TEXT,
+            );
+        }
+        if show_hint {
+            ui.painter().text(
+                centered(42.),
+                Align2::CENTER_CENTER,
+                hint,
+                FontId::proportional(15.),
+                MUTED,
+            );
+        }
+        let rect =
+            Rect::from_center_size(centered(copy_height + CONTROL * 0.5), vec2(width, CONTROL));
+        if area.height() >= CONTROL && button(ui, rect, label, None, first_run, true).clicked() {
+            if first_run {
+                return Some(HostAction::NewHost);
+            } else if searching {
+                self.search.clear();
+            } else {
+                self.filter = Filter::All;
+            }
+        }
+        None
+    }
+
     pub fn table(&mut self, ui: &mut Ui, hosts: &[HostRow]) -> Option<HostAction> {
         self.motion.begin(ui.ctx());
         let bounds = ui.available_rect_before_wrap();
@@ -1281,10 +1522,12 @@ impl HostsView {
         let mut action = None;
         let head = band(r, if short { 8. } else { 28. }, CONTROL);
         let add_width = if r.width() < 275. { 115. } else { 145. };
-        let title = egui::RichText::new("Hosts").size(32.).strong().color(TEXT);
-        ui.place(
+        text(
+            &p,
             col(head, 0., 118_f32.min(r.width() - add_width - 5.)),
-            egui::Label::new(title).selectable(false),
+            "Hosts",
+            FontId::proportional(32.),
+            TEXT,
         );
         if button(
             ui,
@@ -1299,11 +1542,20 @@ impl HostsView {
             action = Some(HostAction::NewHost);
         }
         let search = band(r, if short { 60. } else { 96. }, CONTROL);
-        let allow_keys = ui.is_enabled()
-            && !self.focus_search
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.memory(|m| m.focused().is_none())
-            && ui.input(|i| i.focused);
+        // This scope is disabled for sheets, prompts and the command menu.
+        // Never install a global shortcut: Ctrl+F belongs to a focused PTY.
+        let unlocked =
+            ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.focused);
+        let search_id = ui.make_persistent_id("host-search");
+        if unlocked && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+            // A fast typist can deliver a query in the shortcut frame.
+            ui.memory_mut(|m| m.request_focus(search_id));
+            self.focus_search = true;
+        }
+        let from_search = unlocked
+            && ui.memory(|m| m.has_focus(search_id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+        let allow_keys = unlocked && !self.focus_search && ui.memory(|m| m.focused().is_none());
         if search_box(
             ui,
             search,
@@ -1318,6 +1570,51 @@ impl HostsView {
             if short { 110. } else { 156. },
             if short { 32. } else { 48. },
         );
+        let rows = self.visible(hosts);
+        self.scope_summary(
+            ui,
+            col(head, 102., r.width() - add_width - 116.),
+            rows.len(),
+            hosts.len(),
+        );
+        if rows.is_empty() {
+            let empty = Rect::from_min_max(header.min, r.max - vec2(0., 8.));
+            return self.empty_state(ui, empty, hosts.is_empty()).or(action);
+        }
+        if search.width() > 450.
+            && !self.search.is_empty()
+            && ui.memory(|m| m.has_focus(search_id))
+            && p.layout_no_wrap(self.search.clone(), FontId::proportional(16.), TEXT)
+                .size()
+                .x
+                < search.width() - 230.
+        {
+            // The default monospace face lacks a down arrow. Draw one to keep
+            // this affordance independent of installed fonts.
+            let label = p.text(
+                search.right_center() - vec2(51., 0.),
+                Align2::RIGHT_CENTER,
+                "Results",
+                FontId::proportional(14.),
+                MUTED,
+            );
+            let center = label.left_center() - vec2(17., 0.);
+            let key = Rect::from_center_size(center, vec2(22., 22.));
+            p.rect_filled(key, 4, HOVER);
+            outline(&p, key, 4, BORDER, 1.);
+            p.line_segment(
+                [center - vec2(0., 5.), center + vec2(0., 5.)],
+                stroke(MUTED),
+            );
+            p.add(egui::Shape::line(
+                vec![
+                    center + vec2(-4., 1.),
+                    center + vec2(0., 5.),
+                    center + vec2(4., 1.),
+                ],
+                stroke(MUTED),
+            ));
+        }
         for (cell, title) in columns(header, viewport).into_iter().zip([
             "Alias",
             "Address",
@@ -1326,7 +1623,7 @@ impl HostsView {
             "Group",
             "Last used",
         ]) {
-            text(&p, cell, title, FontId::proportional(15.), TEXT);
+            text(&p, cell, title, FontId::proportional(14.), MUTED);
         }
         p.hline(header.x_range(), header.bottom(), (1., BORDER));
         let foot_h = if short { 54. } else { 76. };
@@ -1340,37 +1637,21 @@ impl HostsView {
             pos2(r.left() - 6., header.bottom()),
             pos2(r.right() + 6., foot.top() - 8.),
         );
-        let rows = self.visible(hosts);
-        if rows.is_empty() {
-            if area.height() > CONTROL {
-                let (label, width) = if hosts.is_empty() {
-                    ("Add your first host", 200.)
-                } else if !self.search.trim().is_empty() {
-                    ("Clear search", 156.)
-                } else {
-                    ("Show all hosts", 166.)
-                };
-                let rect = Rect::from_center_size(area.center(), vec2(width, CONTROL));
-                if button(ui, rect, label, None, true, true).clicked() {
-                    if hosts.is_empty() {
-                        action = Some(HostAction::NewHost);
-                    } else if !self.search.trim().is_empty() {
-                        self.search.clear();
-                    } else {
-                        self.filter = Filter::All;
-                    }
-                }
-            }
-            return action;
-        }
-
+        // At the minimum window height, keep two complete choices visible.
+        let row_height = (area.height() / 2.).clamp(42., ROW);
         let mut current = rows
             .iter()
             .position(|h| self.selected() == Some(&h.id))
             .unwrap_or_default();
-        let mut jump = self.last_index != Some(current);
+        if from_search {
+            ui.memory_mut(|m| m.surrender_focus(search_id));
+            current = 0;
+            self.selected = Some(rows[current].id.clone());
+            self.key_selection = true;
+        }
+        let mut jump = from_search || self.last_index != Some(current);
         if allow_keys {
-            let page = ((area.height() / ROW).floor() as isize - 1).max(1);
+            let page = ((area.height() / row_height).floor() as isize - 1).max(1);
             for (key, delta) in [
                 (Key::ArrowDown, 1isize),
                 (Key::ArrowUp, -1),
@@ -1409,17 +1690,17 @@ impl HostsView {
                 .id_salt("host-scroll")
                 .auto_shrink([false, false]);
             if jump {
-                let y = (current as f32) * ROW;
+                let y = (current as f32) * row_height;
                 let visible = area.height();
                 if y < self.offset {
                     scroll = scroll.vertical_scroll_offset(y);
-                } else if y + ROW > self.offset + visible {
-                    scroll = scroll.vertical_scroll_offset((y + ROW - visible).max(0.));
+                } else if y + row_height > self.offset + visible {
+                    scroll = scroll.vertical_scroll_offset((y + row_height - visible).max(0.));
                 }
             }
-            let result = scroll.show_rows(&mut body, ROW, rows.len(), |ui, range| {
+            let result = scroll.show_rows(&mut body, row_height, rows.len(), |ui, range| {
                 for i in range {
-                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), ROW));
+                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), row_height));
                     if !ui.is_rect_visible(row) {
                         continue;
                     }
@@ -1468,6 +1749,87 @@ mod tests {
             .into_iter()
             .map(|h| h.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn workflow_compact_search_keeps_two_full_matches_and_the_live_selection() {
+        let rows = [host("first", "Lab", None), host("second", "Lab", None)];
+        let mut s = Screen {
+            height: Some(296.),
+            ..Default::default()
+        };
+        s.view.select("second");
+        s.frame(590., &rows, vec![]);
+        s.view.focus_search();
+        s.frame(590., &rows, vec![]);
+        s.frame(590., &rows, vec![egui::Event::Text("lab".into())]);
+        s.frame(590., &rows, vec![]);
+        assert_eq!(s.view.selected(), Some("second"));
+        assert_eq!(s.view.offset, 0.);
+        assert!(s.has("first") && s.has("second") && s.has("Results"));
+    }
+
+    #[test]
+    fn workflow_ctrl_f_accepts_an_immediate_query_without_activation() {
+        let rows = [host("first", "Lab", None), host("second", "Lab", None)];
+        let mut s = Screen::default();
+        s.frame(900., &rows, vec![]);
+        let mut events = press(Key::F);
+        if let egui::Event::Key { modifiers, .. } = &mut events[0] {
+            *modifiers = egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            };
+        }
+        events.push(egui::Event::Text("sec".into()));
+        assert_eq!(s.frame(900., &rows, events), None);
+        assert_eq!(s.view.search, "sec");
+        assert_eq!(s.view.selected(), Some("second"));
+        assert!(s.ctx.wants_keyboard_input());
+    }
+
+    #[test]
+    fn workflow_remove_scope_retains_query_and_updates_live_count() {
+        let mut rows = vec![
+            host("a", "Lab", None),
+            host("b", "Ops", None),
+            host("c", "Ops", None),
+        ];
+        rows[0].user = "deploy".into();
+        rows[1].user = "deploy".into();
+        for width in [590., 1440.] {
+            let mut s = Screen::default();
+            s.view.filter = Filter::Group("Lab".into());
+            s.view.search = "deploy".into();
+            s.frame(width, &rows, vec![]);
+            assert!(s.has("1 / 3") && !s.has("b"));
+            let scope = s
+                .labels
+                .iter()
+                .find(|(t, p)| t == "Lab" && p.y < 80.)
+                .expect("visible scope")
+                .1;
+            s.click(&rows, scope);
+            s.frame(width, &rows, vec![]);
+            assert_eq!(s.view.filter, Filter::All);
+            assert_eq!(s.view.search, "deploy");
+            assert!(s.has("2 / 3") && s.has("b") && !s.has("c"));
+        }
+    }
+
+    #[test]
+    fn workflow_group_and_port_search_must_match_one_host() {
+        let mut rows = vec![host("web-1", "Москва", None), host("web-2", "Lab", None)];
+        rows[0].user = "Deploy".into();
+        rows[0].port = Some(2222);
+        let mut v = HostsView::default();
+        for query in [" МОСКВА  deploy   WEB ", "2222 web", "Москва"] {
+            v.search = query.into();
+            assert_eq!(names(&mut v, &rows), ["web-1"]);
+        }
+        v.search = "Lab deploy".into();
+        assert!(names(&mut v, &rows).is_empty());
     }
 
     #[test]
@@ -1839,6 +2201,63 @@ mod tests {
                 HostDragOrigin::Table
             };
             assert_eq!(payload.as_deref(), Some(&HostDrag("second".into(), origin)));
+            let viewport = s.ctx.content_rect();
+            for ptr in [
+                viewport.right_center(),
+                viewport.right_bottom(),
+                viewport.left_bottom(),
+            ] {
+                s.frame(1440., &rows, vec![egui::Event::PointerMoved(ptr)]);
+                let badge = s
+                    .paint
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r)
+                            if r.fill == SELECTED && r.rect.size() == vec2(178., 34.) =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("drag label");
+                assert!(viewport.contains_rect(badge), "{badge:?} at {ptr:?}");
+                assert!(!badge.contains(ptr));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_views_explain_the_filter_and_offer_a_way_back() {
+        let rows = [host("first", "Lab", None)];
+        for width in [590., 1440.] {
+            let mut s = Screen {
+                height: Some(296.),
+                ..Default::default()
+            };
+            s.frame(width, &[], vec![]);
+            assert!(s.has("No saved hosts") && !s.has("Alias"));
+            let add = s.point("Add your first host");
+            assert_eq!(s.click(&[], add), Some(HostAction::NewHost));
+            for (filter, title) in [
+                (Filter::Starred, "No starred hosts"),
+                (Filter::Recent, "No recent connections"),
+                (Filter::Group("Empty".into()), "This group is empty"),
+            ] {
+                s.view.filter = filter;
+                s.frame(width, &rows, vec![]);
+                assert!(s.has(title) && !s.has("Alias"));
+                let reset = s.point("Show all hosts");
+                s.click(&rows, reset);
+                s.frame(width, &rows, vec![]);
+                assert!(s.has("first") && s.has("Alias"));
+            }
+            s.view.search = "ghost".into();
+            s.frame(width, &rows, vec![]);
+            assert!(s.has("No matching hosts"));
+            let clear = s.point("Clear search");
+            s.click(&rows, clear);
+            s.frame(width, &rows, vec![]);
+            assert!(s.has("first"));
         }
     }
 

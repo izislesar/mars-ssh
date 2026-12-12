@@ -1,17 +1,18 @@
 //! Split panes and the shared window palette. Sessions live outside the tree.
 use eframe::egui::{self, Color32, Rect, Ui, emath::GuiRounding};
 
-pub const BG: Color32 = Color32::from_rgb(0x17, 0x17, 0x16);
-pub const PANEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x1B);
-pub const BORDER: Color32 = Color32::from_rgb(0x39, 0x36, 0x33);
-pub const TEXT: Color32 = Color32::from_rgb(0xF3, 0xED, 0xE3);
-pub const MUTED: Color32 = Color32::from_rgb(0xBE, 0xB6, 0xA9);
-pub const ACCENT: Color32 = Color32::from_rgb(0xEF, 0xB4, 0x8C);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(0x19, 0x16, 0x13);
-pub const CONNECTED: Color32 = Color32::from_rgb(0x98, 0xBE, 0x88);
-pub const HOVER: Color32 = Color32::from_rgb(0x28, 0x25, 0x22);
-pub const SELECTED: Color32 = Color32::from_rgb(0x39, 0x30, 0x29);
-pub const ERROR: Color32 = Color32::from_rgb(0xF2, 0x9C, 0x91);
+pub const BG: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
+pub const PANEL: Color32 = Color32::from_rgb(0x1C, 0x21, 0x29);
+pub const BORDER: Color32 = Color32::from_rgb(0x33, 0x3B, 0x47);
+pub const TEXT: Color32 = Color32::from_rgb(0xEF, 0xF3, 0xF9);
+pub const MUTED: Color32 = Color32::from_rgb(0xAD, 0xBA, 0xCC);
+pub const ACCENT: Color32 = Color32::from_rgb(0xA6, 0xCB, 0xFA);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x10, 0x19, 0x23);
+pub const CONNECTED: Color32 = Color32::from_rgb(0x86, 0xD8, 0xB3);
+pub const HOVER: Color32 = Color32::from_rgb(0x24, 0x2C, 0x37);
+pub const SELECTED: Color32 = Color32::from_rgb(0x2B, 0x3B, 0x50);
+pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0xAB, 0xA4);
+pub const STARRED: Color32 = Color32::from_rgb(0xF4, 0xBB, 0x86);
 pub const WARN: Color32 = ACCENT;
 
 pub fn apply_theme(ctx: &egui::Context) {
@@ -154,17 +155,24 @@ pub fn pane_at(panes: &[(PaneId, Rect)], pos: egui::Pos2) -> Option<(PaneId, Rec
 }
 
 /// Draw after the terminal panes; this preview never captures input.
-pub fn paint_drop_preview(ui: &Ui, rect: Rect) {
+pub fn paint_drop_preview(ui: &Ui, rect: Rect, label: &str, level: f32) {
     if !rect.is_positive() || !rect.is_finite() {
         return;
     }
-    ui.painter_at(rect).rect(
+    let p = ui.painter_at(rect);
+    p.rect(
         rect,
         6,
-        ACCENT.gamma_multiply(0.13),
+        ACCENT.gamma_multiply(0.06 + 0.07 * level),
         (2., ACCENT),
         egui::StrokeKind::Inside,
     );
+    let text = p.layout_no_wrap(label.to_owned(), egui::FontId::proportional(15.), ACCENT);
+    let badge = Rect::from_center_size(rect.center(), text.size() + egui::vec2(28., 16.));
+    if rect.shrink(8.).contains_rect(badge) {
+        p.rect_filled(badge, 6, PANEL);
+        p.galley(badge.min + egui::vec2(14., 8.), text, ACCENT);
+    }
 }
 
 #[derive(Debug, PartialEq)]

@@ -25,7 +25,6 @@ use eframe::egui::{self, Color32, Event, Key, Modifiers, Rect, Ui, vec2};
 const CELL_W: f32 = 9.;
 const CELL_H: f32 = 19.;
 const HISTORY: usize = 5000;
-const MINT: Color32 = Color32::from_rgb(0xEF, 0xB4, 0x8C);
 
 struct Size(usize, usize);
 
@@ -538,12 +537,12 @@ fn palette(colors: &Colors, i: usize) -> Color32 {
             Color32::from_rgb(shade(n / 36), shade(n / 6), shade(n))
         }
         232..=255 => Color32::from_gray(8 + (i - 232) as u8 * 10),
-        257 => Color32::from_rgb(0x17, 0x17, 0x16),
-        258 => MINT,
+        257 => crate::layout::BG,
+        258 => crate::layout::ACCENT,
         259..=266 => palette(colors, i - 259).gamma_multiply_u8(170),
         267 => Color32::WHITE,
         268 => palette(colors, 256).gamma_multiply_u8(170),
-        _ => Color32::from_rgb(0xF3, 0xED, 0xE3),
+        _ => crate::layout::TEXT,
     }
 }
 

@@ -267,6 +267,9 @@ fn search_shortcut_focuses_the_filter_then_leaves_spaces_as_text() {
     assert!(!d.visible("nyc-api"));
     d.leader(Key::A);
     assert!(d.visible("nas a"));
+    // Both terms match nas; append an absent term to exercise zero results.
+    assert!(d.visible("1 / 8"));
+    d.paint(vec![Event::Text(" ghost".into())]);
     assert!(d.visible("Clear search"));
     assert!(!d.visible("Authentication"));
 }
@@ -720,4 +723,38 @@ fn rejected_draft_paste_cannot_send_the_partial_line_in_the_same_frame() {
     ]);
     assert!(d.app.panes[&1].drafting);
     assert_eq!(d.app.panes[&1].draft.text, "printf 'keep-%s\\n' ab");
+}
+
+#[test]
+fn password_editor_masks_clears_and_saves_only_a_random_reference() {
+    let mut d = Desktop::with_app(Mars::demo_hosts());
+    d.leader(Key::E);
+    d.settle();
+    d.click("Password", 0);
+    d.click("Enter password", 0);
+    d.paint(vec![Event::Paste("multi\nline".into())]);
+    assert!(d.visible("Use a single line of up to 900 bytes."));
+    assert!(d.visible("Enter password"));
+    d.paint(vec![Event::Text("SYNTHETIC marker".into())]);
+    assert!(d.labels.iter().all(|(s, _)| !s.contains("SYNTHETIC")));
+    let out = d.paint_frame(vec![Event::Copy], Modifiers::NONE);
+    assert!(
+        !out.iter()
+            .any(|e| matches!(e, egui::OutputCommand::CopyText(_)))
+    );
+    d.click("SSH config", 0);
+    d.click("Password", 0);
+    assert!(
+        d.visible("Enter password"),
+        "switching auth must wipe the draft"
+    );
+    d.click("Enter password", 0);
+    d.paint(vec![Event::Text("SYNTHETIC replacement".into())]);
+    d.click("Save", 0);
+    d.settle();
+    assert!(!d.visible("Edit host"));
+    let encoded = toml::to_string(&d.app.profiles).unwrap();
+    assert!(!encoded.contains("SYNTHETIC"));
+    assert!(encoded.contains("credential_id = "));
+    assert!(!encoded.contains("password = "));
 }

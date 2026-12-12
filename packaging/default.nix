@@ -25,6 +25,8 @@ pkgs.rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkgs.pkg-config pkgs.patchelf pkgs.desktop-file-utils ];
   buildInputs = gui;
   postPatch = ''
+    substituteInPlace src/credentials.rs \
+      --replace-fail "/usr/bin/secret-tool" "${lib.getBin pkgs.libsecret}/bin/secret-tool"
     substituteInPlace src/session.rs \
       --replace-fail "/usr/bin/ssh" "${pkgs.openssh}/bin/ssh" \
       --replace-fail "/bin/bash" "${pkgs.bashInteractive}/bin/bash"

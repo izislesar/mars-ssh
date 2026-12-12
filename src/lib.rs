@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod credentials;
 pub mod echo;
 pub mod keys;
 pub mod layout;

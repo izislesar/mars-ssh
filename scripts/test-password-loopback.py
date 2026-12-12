@@ -17,7 +17,18 @@ class Server(paramiko.ServerInterface):
         self.shell = threading.Event()
 
     def get_allowed_auths(self, username):
-        return "password"
+        return "keyboard-interactive" if self.expected == "fixture code" else "password"
+
+    def check_auth_interactive(self, username, submethods):
+        query = paramiko.InteractiveQuery()
+        query.add_prompt("mars@127.0.0.1's password: ", echo=False)
+        return query
+
+    def check_auth_interactive_response(self, responses):
+        if responses == ["fixture code"]:
+            self.answers.append(("mars", responses[0]))
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
 
     def check_auth_password(self, username, password):
         self.answers.append((username, password))
@@ -49,7 +60,9 @@ def main():
         (key, "good ß password", ["wrong synthetic", "good ß password"]),
         (key, "fresh synthetic", ["fresh synthetic"]),
         (changed, None, []),
+        (changed, None, []),
         (key, None, []),
+        (key, "fixture code", ["fixture code"]),
     ]
     errors = []
     completed = []
@@ -113,7 +126,7 @@ def main():
             return result.returncode
         assert len(completed) == len(scenarios)
         assert not (folder / "cancelled_known_hosts").exists()
-        print("Verified host trust, wrong-password retry, reconnect, changed key, cancellation, and no password echo.")
+        print("Verified host trust before keyring lookup, rejected saved password, automatic reconnect login, changed key on connect/retry, cancellation, manual MFA and no password echo.")
         return 0
 
 
