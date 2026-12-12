@@ -3,7 +3,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Debug, Default)]
 pub struct HostRow {
@@ -91,9 +91,17 @@ pub struct HostsView {
     offset: f32,
     last_index: Option<usize>,
     reveal_saved: bool,
+    motion: Motion,
 }
 
 impl HostsView {
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        if self.motion.reduced != reduce {
+            self.motion.reduced = reduce;
+            self.motion.states.clear();
+        }
+    }
+
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }
@@ -180,6 +188,77 @@ use mars_ssh::layout::{
 const ROW: f32 = 52.;
 const CONTROL: f32 = 44.;
 
+/// Paint-only transitions. Never move a hit target or defer a change to selection.
+/// A scrolling inventory must not leave a permanent animation per host in egui.
+#[derive(Default)]
+struct Motion {
+    reduced: bool,
+    frame: u64,
+    dt: f32,
+    states: HashMap<egui::Id, Fade>,
+}
+
+struct Fade {
+    seen: u64,
+    amount: f32,
+}
+
+impl Motion {
+    fn begin(&mut self, ctx: &egui::Context) {
+        let frame = ctx.cumulative_frame_nr();
+        if self.reduced || self.frame == frame {
+            return;
+        }
+        self.frame = frame;
+        self.dt = ctx.input(|i| i.stable_dt.min(1. / 30.));
+        self.states
+            .retain(|_, fade| fade.seen >= frame.saturating_sub(1));
+    }
+
+    fn fade(&mut self, ctx: &egui::Context, id: egui::Id, active: bool, seconds: f32) -> f32 {
+        let target = if active { 1. } else { 0. };
+        if self.reduced {
+            return target;
+        }
+        let fade = self.states.entry(id).or_insert(Fade {
+            seen: self.frame,
+            amount: target,
+        });
+        if fade.seen != self.frame {
+            // Advance at most once even when egui performs another layout pass.
+            fade.seen = self.frame;
+            let step = self.dt / seconds;
+            fade.amount += (target - fade.amount).clamp(-step, step);
+        }
+        if fade.amount != target {
+            ctx.request_repaint();
+        }
+        // Symmetric easing keeps reversals continuous under fast pointer movement.
+        let t = fade.amount;
+        t * t * (3. - 2. * t)
+    }
+
+    fn highlight(
+        &mut self,
+        ui: &Ui,
+        id: egui::Id,
+        rect: Rect,
+        radius: u8,
+        hovered: bool,
+        selected: bool,
+    ) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let over = self.fade(ui.ctx(), id.with("over"), hovered, 0.10);
+        let picked = self.fade(ui.ctx(), id.with("selected"), selected, 0.13);
+        if over > 0. || picked > 0. {
+            let fill = HOVER.gamma_multiply(over).lerp_to_gamma(SELECTED, picked);
+            ui.painter().rect_filled(rect, radius, fill);
+        }
+    }
+}
+
 fn band(rect: Rect, dy: f32, height: f32) -> Rect {
     Rect::from_min_size(rect.min + vec2(0., dy), vec2(rect.width(), height))
 }
@@ -222,10 +301,10 @@ enum Icon {
     Add,
     Search,
     List,
-    Star(bool),
+    Star(f32),
     Recent,
     Folder,
-    Expand(bool),
+    Expand(f32),
     Key,
     Gear,
     More,
@@ -277,18 +356,22 @@ fn icon(p: &Painter, c: Pos2, which: Icon, ink: Color32) {
             (8., 6.),
             (-8., 6.),
         ]),
-        Icon::Expand(true) => path(&[(-5., -2.), (0., 3.), (5., -2.)]),
-        Icon::Expand(false) => path(&[(-2., -5.), (3., 0.), (-2., 5.)]),
-        Icon::Star(filled) => {
+        Icon::Expand(amount) => {
+            let turn = egui::emath::Rot2::from_angle(std::f32::consts::FRAC_PI_2 * amount);
+            let points = [vec2(-2., -5.), vec2(3., 0.), vec2(-2., 5.)].map(|v| c + turn * v);
+            p.add(egui::Shape::line(points.to_vec(), pen));
+        }
+        Icon::Star(amount) => {
             let points: Vec<_> = (0..10)
                 .map(|i| {
                     let a = std::f32::consts::PI * i as f32 / 5.;
                     c + vec2(a.sin(), -a.cos()) * if i % 2 == 0 { 9. } else { 4.3 }
                 })
                 .collect();
-            if filled {
+            if amount > 0. {
                 // One fan avoids antialiasing seams along the internal edges.
                 let mut fill = egui::Mesh::default();
+                let ink = ink.gamma_multiply(amount);
                 fill.colored_vertex(c, ink);
                 for &point in &points {
                     fill.colored_vertex(point, ink);
@@ -476,6 +559,7 @@ fn host_menu(ui: &mut Ui, h: &HostRow, action: &mut Option<HostAction>) {
 
 fn nav(
     ui: &Ui,
+    motion: &mut Motion,
     r: Rect,
     title: &str,
     glyph: Icon,
@@ -484,9 +568,7 @@ fn nav(
 ) -> Response {
     let resp = control(ui, r, ("nav", title), title, true);
     let p = ui.painter();
-    if selected || resp.hovered() {
-        p.rect_filled(r, 6, if selected { SELECTED } else { HOVER });
-    }
+    motion.highlight(ui, resp.id, r, 6, resp.hovered(), selected);
     if resp.has_focus() {
         outline(p, r, 6, ACCENT, 2.);
     }
@@ -512,6 +594,7 @@ fn nav(
 
 impl HostsView {
     pub fn sidebar(&mut self, ui: &mut Ui, hosts: &[HostRow]) -> Option<HostAction> {
+        self.motion.begin(ui.ctx());
         let r = ui.available_rect_before_wrap();
         let p = ui.painter();
         p.rect_filled(r, 0, PANEL);
@@ -522,6 +605,7 @@ impl HostsView {
         let mut action = None;
         if nav(
             ui,
+            &mut self.motion,
             band(content, bottom + 5., CONTROL),
             "Key manager",
             Icon::Key,
@@ -534,6 +618,7 @@ impl HostsView {
         }
         if nav(
             ui,
+            &mut self.motion,
             band(content, bottom + 49., CONTROL),
             "Settings",
             Icon::Gear,
@@ -560,11 +645,21 @@ impl HostsView {
                 let starred = hosts.iter().filter(|h| h.starred).count();
                 for (title, glyph, filter, count) in [
                     ("All hosts", Icon::List, Filter::All, Some(hosts.len())),
-                    ("Starred", Icon::Star(false), Filter::Starred, Some(starred)),
+                    ("Starred", Icon::Star(0.), Filter::Starred, Some(starred)),
                     ("Recent", Icon::Recent, Filter::Recent, None),
                 ] {
                     let (_, r) = ui.allocate_space(vec2(ui.available_width(), CONTROL));
-                    if nav(ui, r, title, glyph, self.filter == filter, count).clicked() {
+                    if nav(
+                        ui,
+                        &mut self.motion,
+                        r,
+                        title,
+                        glyph,
+                        self.filter == filter,
+                        count,
+                    )
+                    .clicked()
+                    {
                         self.filter = filter;
                         self.search.clear();
                         self.last_index = None;
@@ -646,14 +741,22 @@ impl HostsView {
                         .on_hover_text(display);
                         let active = matches!(&self.filter,Filter::Group(g) if g==name);
                         let p = ui.painter();
-                        if active || pick.hovered() || expand.hovered() {
-                            p.rect_filled(r, 6, if active { SELECTED } else { HOVER });
-                        }
+                        self.motion.highlight(
+                            ui,
+                            pick.id,
+                            r,
+                            6,
+                            pick.hovered() || expand.hovered(),
+                            active,
+                        );
                         if pick.has_focus() || expand.has_focus() {
                             outline(p, r, 6, ACCENT, 2.);
                         }
                         if !members.is_empty() {
-                            icon(p, expand.rect.center(), Icon::Expand(open), MUTED);
+                            let turn =
+                                self.motion
+                                    .fade(ui.ctx(), expand.id.with("turn"), open, 0.14);
+                            icon(p, expand.rect.center(), Icon::Expand(turn), MUTED);
                         }
                         icon(p, r.left_center() + vec2(48., 0.), Icon::Folder, TEXT);
                         text(
@@ -747,9 +850,8 @@ impl HostsView {
                         drag(&resp, h, HostDragOrigin::Tree);
                         let selected = self.selected() == Some(&h.id);
                         let p = ui.painter();
-                        if selected || resp.hovered() {
-                            p.rect_filled(r, 5, if selected { SELECTED } else { HOVER });
-                        }
+                        self.motion
+                            .highlight(ui, resp.id, r, 5, resp.hovered(), selected);
                         let dot = r.left_center() + vec2(17., 0.);
                         if h.connected {
                             p.circle_filled(dot, 4., CONNECTED);
@@ -1023,6 +1125,7 @@ fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAct
 
 fn table_row(
     ui: &Ui,
+    motion: &mut Motion,
     r: Rect,
     host: &HostRow,
     selected: bool,
@@ -1068,9 +1171,14 @@ fn table_row(
         true,
     );
     let highlight = r.expand2(vec2(5., 0.));
-    if selected || hit.hovered() || star.hovered() || opts.hovered() {
-        p.rect_filled(highlight, 3, if selected { SELECTED } else { HOVER });
-    }
+    motion.highlight(
+        ui,
+        hit.id,
+        highlight,
+        3,
+        hit.hovered() || star.hovered() || opts.hovered(),
+        selected,
+    );
     if selected {
         p.rect_filled(col(highlight, 0., 3.), 1, ACCENT);
         if keyboard {
@@ -1078,15 +1186,13 @@ fn table_row(
         }
     }
     p.hline(r.x_range(), r.bottom(), (1., BORDER));
+    let fill = motion.fade(ui.ctx(), star.id.with("fill"), host.starred, 0.13);
+    let over = motion.fade(ui.ctx(), star.id.with("over"), star.hovered(), 0.10);
     icon(
         p,
         star.rect.center(),
-        Icon::Star(host.starred),
-        if host.starred || star.hovered() {
-            ACCENT
-        } else {
-            MUTED
-        },
+        Icon::Star(fill),
+        MUTED.lerp_to_gamma(ACCENT, fill.max(over)),
     );
     if star.clicked() {
         action = Some(HostAction::ToggleStar(host.id.clone()));
@@ -1161,6 +1267,7 @@ fn table_row(
 
 impl HostsView {
     pub fn table(&mut self, ui: &mut Ui, hosts: &[HostRow]) -> Option<HostAction> {
+        self.motion.begin(ui.ctx());
         let bounds = ui.available_rect_before_wrap();
         let viewport = ui.ctx().content_rect().width();
         let short = bounds.height() < 520.;
@@ -1279,7 +1386,14 @@ impl HostsView {
                     jump = true;
                 }
             }
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+            // A key held while leaving a navigation button can repeat here.
+            // Unlike list traversal, connecting requires a fresh press.
+            if ui.input_mut(|i| {
+                i.events.iter().any(|event| matches!(event,
+                    egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.matches_logically(egui::Modifiers::NONE)
+                )) && i.consume_key(egui::Modifiers::NONE, Key::Enter)
+            }) {
                 action = Some(HostAction::Connect(rows[current].id.clone()));
             }
         }
@@ -1306,8 +1420,12 @@ impl HostsView {
             let result = scroll.show_rows(&mut body, ROW, rows.len(), |ui, range| {
                 for i in range {
                     let (_, row) = ui.allocate_space(vec2(ui.available_width(), ROW));
+                    if !ui.is_rect_visible(row) {
+                        continue;
+                    }
                     let (picked, act) = table_row(
                         ui,
+                        &mut self.motion,
                         row.shrink2(vec2(6., 0.)),
                         rows[i],
                         i == current,
@@ -1422,6 +1540,7 @@ mod tests {
         shapes: usize,
         height: Option<f32>,
         side_width: Option<f32>,
+        paint: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Screen {
@@ -1471,7 +1590,55 @@ mod tests {
                     None
                 })
                 .collect();
+            self.paint = output.shapes;
             action
+        }
+
+        fn background(&self, label: &str, height: f32) -> Color32 {
+            let point = self.point(label);
+            self.paint
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.contains(point)
+                            && r.rect.height() == height
+                            && r.rect.width() > 150.
+                            && r.fill != Color32::TRANSPARENT =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(Color32::TRANSPARENT)
+        }
+
+        fn star_alpha(&self) -> u8 {
+            self.paint
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 11 => {
+                        Some(mesh.vertices[0].color.a())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0)
+        }
+
+        fn chevron_tip(&self) -> Pos2 {
+            let y = self.point("Lab").y;
+            self.paint
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Path(path)
+                        if path.points.len() == 3
+                            && path.points[1].x < 32.
+                            && (path.points[1].y - y).abs() < 5. =>
+                    {
+                        Some(path.points[1])
+                    }
+                    _ => None,
+                })
+                .expect("group disclosure chevron")
         }
 
         fn has(&self, label: &str) -> bool {
@@ -1505,6 +1672,103 @@ mod tests {
         fn click(&mut self, hosts: &[HostRow], pos: Pos2) -> Option<HostAction> {
             self.mouse(hosts, pos, true);
             self.mouse(hosts, pos, false)
+        }
+    }
+
+    #[test]
+    fn row_backdrop_eases_without_delaying_selection_or_moving_hit_targets() {
+        let rows = [host("first", "", None), host("second", "", None)];
+        let mut s = Screen::default();
+        s.frame(900., &rows, vec![]);
+        let point = s.point("second");
+        assert_eq!(s.background("first", ROW), SELECTED);
+        assert_eq!(s.background("second", ROW), Color32::TRANSPARENT);
+        s.frame(900., &rows, press(Key::ArrowDown));
+        assert_eq!(s.view.selected(), Some("second"));
+        let mid = s.background("second", ROW);
+        assert!(
+            (1..255).contains(&mid.a()),
+            "expected an in-between fill: {mid:?}"
+        );
+        assert_eq!(
+            s.frame(900., &rows, press(Key::Enter)),
+            Some(HostAction::Connect("second".into()))
+        );
+        for _ in 0..12 {
+            s.frame(900., &rows, vec![]);
+            assert_eq!(s.point("second"), point);
+        }
+        assert_eq!(s.background("second", ROW), SELECTED);
+        assert_eq!(s.background("first", ROW), Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn sidebar_hover_and_disclosure_ease_without_delaying_group_expansion() {
+        let rows = [host("server", "Lab", None)];
+        let mut s = Screen::default();
+        s.frame(1440., &rows, vec![]);
+        let closed = s.chevron_tip();
+        let pos = s.point("Starred");
+        s.frame(1440., &rows, vec![egui::Event::PointerMoved(pos)]);
+        assert!((1..255).contains(&s.background("Starred", CONTROL).a()));
+        s.click(&rows, closed);
+        s.frame(1440., &rows, vec![]);
+        let mid = s.chevron_tip();
+        assert!(s.point("server").x < 264., "tree should already be open");
+        for _ in 0..12 {
+            s.frame(1440., &rows, vec![]);
+        }
+        let open = s.chevron_tip();
+        assert!(open.x < mid.x && mid.x < closed.x && closed.y < mid.y && mid.y < open.y);
+    }
+
+    #[test]
+    fn star_feedback_follows_host_identity_when_sorting_changes() {
+        let mut rows = [host("one", "", None), host("two", "", None)];
+        let mut s = Screen::default();
+        s.frame(900., &rows, vec![]);
+        assert_eq!(s.star_alpha(), 0);
+        rows[1].starred = true;
+        s.frame(900., &rows, vec![]);
+        assert!(s.point("two").y < s.point("one").y);
+        assert!((1..255).contains(&s.star_alpha()));
+        for _ in 0..12 {
+            s.frame(900., &rows, vec![]);
+        }
+        assert_eq!(s.star_alpha(), 255);
+        assert_eq!(s.view.selected(), Some("one"));
+    }
+
+    #[test]
+    fn reduced_motion_snaps_and_does_not_resume_a_stale_transition() {
+        let mut rows = [host("a", "", None), host("b", "", None)];
+        let mut s = Screen::default();
+        s.frame(900., &rows, vec![]);
+        s.frame(900., &rows, press(Key::ArrowDown));
+        s.view.set_reduce_motion(true);
+        rows[1].starred = true;
+        s.frame(900., &rows, vec![]);
+        assert_eq!(s.background("b", ROW), SELECTED);
+        assert_eq!(s.background("a", ROW), Color32::TRANSPARENT);
+        assert_eq!(s.star_alpha(), 255);
+        assert!(s.view.motion.states.is_empty());
+        s.view.set_reduce_motion(false);
+        s.frame(900., &rows, vec![]);
+        assert_eq!(s.background("b", ROW), SELECTED);
+        assert_eq!(s.star_alpha(), 255);
+    }
+
+    #[test]
+    fn motion_cache_tracks_only_the_current_and_previous_viewport() {
+        let rows: Vec<_> = (0..4096)
+            .map(|i| host(&format!("db-{i}"), "Lab", None))
+            .collect();
+        let mut s = Screen::default();
+        s.view.expanded.insert("Lab".into());
+        for row in rows.iter().step_by(128) {
+            s.view.select(&row.id);
+            s.frame(1440., &rows, vec![]);
+            assert!(s.view.motion.states.len() < 160);
         }
     }
 

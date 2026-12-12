@@ -102,10 +102,6 @@ impl Desktop {
         self.paint(vec![button(end, false)]);
         self.paint(vec![]);
     }
-
-    fn visible(&self, label: &str) -> bool {
-        self.labels.iter().any(|(s, _)| s == label)
-    }
 }
 
 #[test]
@@ -124,12 +120,103 @@ fn chrome_space_d_enters_draft_without_a_literal_command_key() {
 fn modal_space_a_is_group_text_instead_of_another_command() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.leader(Key::G);
+    d.settle();
     d.click("e.g. Production", 0);
     d.paint(vec![Event::Text("team".into())]);
     d.leader(Key::A);
     d.click("Save", 0);
     assert!(d.app.profiles.groups.iter().any(|g| g == "team a"));
     assert!(d.app.panes.values().all(|p| p.session.is_none()));
+}
+
+#[test]
+fn editor_initial_input_lands_while_sheet_slides() {
+    for reduced in [false, true] {
+        for command in [Key::A, Key::G] {
+            let mut d = Desktop::with_app(Mars::empty_demo());
+            d.app.reduce_motion = reduced;
+            d.leader(command);
+            d.printable(Key::A, "a");
+            d.printable(Key::B, "b");
+            d.printable(Key::C, "c");
+            d.settle();
+            assert!(
+                d.visible("abc"),
+                "{command:?} reduced={reduced}: {:?}",
+                d.labels
+            );
+        }
+    }
+}
+
+#[test]
+fn editor_accepts_only_text_after_the_command_in_the_same_frame() {
+    for command in [Key::A, Key::G] {
+        let mut d = Desktop::with_app(Mars::empty_demo());
+        d.printable(Key::Space, " ");
+        let mut events = vec![Event::Text("earlier".into())];
+        for key in [command, Key::A, Key::B] {
+            let press = |pressed| Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            events.extend([
+                press(true),
+                Event::Text(key.name().to_ascii_lowercase()),
+                press(false),
+            ]);
+        }
+        d.paint(events);
+        d.settle();
+        assert!(
+            d.visible("ab"),
+            "lost or duplicated batched input after {command:?}"
+        );
+    }
+}
+
+#[test]
+fn compact_editor_follows_tab_and_shift_tab() {
+    for reduced in [false, true] {
+        let mut d = Desktop::with_app(Mars::empty_demo());
+        d.size = vec2(590., 390.);
+        d.app.reduce_motion = reduced;
+        d.leader(Key::A);
+        d.settle();
+        let fields = [
+            "e.g. fra-01",
+            "Hostname or IP address",
+            "SSH configuration default",
+            "22",
+            "Ungrouped",
+            "SSH config",
+            "SSH key",
+            "Password",
+            "Local private-key path",
+            "Pick a key from ~/.ssh",
+        ];
+        for (modifiers, hint) in fields
+            .iter()
+            .skip(1)
+            .map(|s| (Modifiers::NONE, s))
+            .chain(fields.iter().rev().skip(1).map(|s| (Modifiers::SHIFT, s)))
+        {
+            d.key(Key::Tab, modifiers);
+            d.settle();
+            let id = d.ctx.memory(|m| m.focused()).expect("keyboard focus");
+            let field = d.ctx.read_response(id).unwrap().rect;
+            assert!(
+                d.labels
+                    .iter()
+                    .any(|(s, p)| s == hint && field.contains(*p)),
+                "focus outside sheet: {hint} {field:?} {modifiers:?} reduced={reduced}"
+            );
+            assert!(d.visible("Save") && d.visible("Cancel"));
+        }
+    }
 }
 
 #[test]
@@ -154,12 +241,16 @@ fn drag_swaps_pane_positions_without_replacing_their_live_state() {
 fn edit_host_password_mode_saves_only_auth_choice() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.leader(Key::E);
+    d.settle();
     assert!(d.visible("Edit host"));
     d.click("SSH key", 0);
     assert!(d.visible("Identity file"));
+    assert!(d.labels.iter().any(|(s, _)| s.starts_with("Direct only.")));
     d.click("Password", 0);
     assert!(!d.visible("Identity file"));
+    assert!(!d.labels.iter().any(|(s, _)| s.starts_with("Direct only.")));
     d.click("Save", 0);
+    d.settle();
     assert!(!d.visible("Edit host"));
     let p = d.app.profiles.get("nyc-api").unwrap();
     assert_eq!(p.auth, AuthMethod::Password);
@@ -299,8 +390,10 @@ fn minimum_window_keeps_editor_actions_visible_when_scrolling_to_auth() {
     d.size = vec2(590., 390.);
     d.paint(vec![]);
     d.leader(Key::E);
+    d.settle();
     assert!(d.visible("Cancel") && d.visible("Save"));
-    let point = d.position("nyc-api", 0);
+    // The same alias is also visible in the disabled table behind the sheet.
+    let point = d.position("Edit host", 0) + vec2(0., 55.);
     d.paint(vec![Event::PointerMoved(point)]);
     for _ in 0..5 {
         d.paint(vec![Event::MouseWheel {
@@ -312,6 +405,7 @@ fn minimum_window_keeps_editor_actions_visible_when_scrolling_to_auth() {
     assert!(d.visible("Identity file"));
     assert!(d.visible("Save"));
     d.click("Cancel", 0);
+    d.settle();
     assert!(!d.visible("Edit host"));
 }
 
@@ -386,6 +480,46 @@ fn rapid_clipboard_shortcuts_preserve_control_bytes_without_leaking_bare_paste()
     let received = d.app.panes[&1].terminal.copy_text();
     // Ctrl+C / Ctrl+V / Ctrl+X / "clip" / '#'.
     assert!(received.contains("03 16 18 63 6c 69 70 23"), "{received}");
+}
+
+#[test]
+fn terminal_focus_reports_pass_without_forwarding_unfocused_input() {
+    let mut d = Desktop::new();
+    d.demo();
+    let probe = concat!(
+        "stty raw -echo; printf '\\033[?1004hfocus-%s\\r\\n' ready; ",
+        "timeout 3 head -n 1 | od -An -tx1; stty sane; printf '\\033[?1004lfocus-%s\\n' done"
+    );
+    d.paint(vec![Event::Text(probe.into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    d.wait_for_output("focus-ready");
+
+    // An unfocused frame may contain pending text and clipboard events.
+    // Only the requested DECSET 1004 transition should cross the PTY.
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, d.size)),
+        focused: false,
+        events: vec![
+            Event::WindowFocused(false),
+            Event::Text("ignored".into()),
+            ctrl_event(Key::V, true, true),
+            Event::Paste("private".into()),
+            ctrl_event(Key::V, true, false),
+        ],
+        ..Default::default()
+    };
+    let _ = d.ctx.run(input, |ctx| d.app.update(ctx, &mut d.frame));
+    d.paint(vec![Event::WindowFocused(true)]);
+    d.key(Key::J, Modifiers::CTRL); // LF terminates the raw probe.
+    d.wait_for_output("focus-done");
+    let received = d.app.panes[&1].terminal.copy_text();
+    // FocusOut, FocusIn, LF; no keyboard or clipboard payload.
+    assert!(
+        received
+            .lines()
+            .any(|line| line.trim() == "1b 5b 4f 1b 5b 49 0a"),
+        "{received}"
+    );
 }
 
 #[test]

@@ -57,6 +57,17 @@ impl Commands {
     /// Retain the order of every unrelated event. Only fresh, unmodified presses
     /// in workspace scope can start a sequence or select a command.
     pub fn input(&mut self, events: &mut Vec<Event>, allowed: bool) -> Option<Command> {
+        self.input_with_editor_text(events, allowed, None)
+    }
+
+    /// The new editor's first egui pass only measures its sheet. Hand committed
+    /// keystrokes after the shortcut in that same batch to its first field.
+    pub fn input_with_editor_text(
+        &mut self,
+        events: &mut Vec<Event>,
+        allowed: bool,
+        mut initial_text: Option<&mut String>,
+    ) -> Option<Command> {
         if !allowed {
             self.cancel();
         }
@@ -73,6 +84,18 @@ impl Commands {
                     Key::Space => text == " ",
                     _ => text.chars().count() == 1,
                 };
+            }
+            if workspace
+                && matches!(
+                    command,
+                    Some(Command::AddHost | Command::NewGroup | Command::EditHost)
+                )
+                && let Some(field) = initial_text.as_deref_mut()
+                && let Event::Text(text) = event
+                && !text.chars().any(char::is_control)
+            {
+                field.push_str(text);
+                return false;
             }
             if matches!(event, Event::WindowFocused(false)) {
                 self.cancel();

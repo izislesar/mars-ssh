@@ -120,10 +120,31 @@ fn ssh_command(
     match target.auth {
         AuthMethod::Auto => {} // Preserve OpenSSH config, agent and legacy -i.
         AuthMethod::Key => {
-            if target.identity.is_none() {
-                return Err("Choose a private key file.".into());
+            let identity = target
+                .identity
+                .as_ref()
+                .ok_or("Choose a private key file.")?;
+            let path = identity.to_string_lossy();
+            if !(identity.is_absolute() || path.starts_with("~/"))
+                || path.contains('%')
+                || path.contains("${")
+            {
+                return Err("Use an absolute key path or ~/path, without SSH tokens.".into());
             }
+            // IdentityFile and CertificateFile accumulate across SSH config
+            // files. IdentitiesOnly=yes does NOT exclude configured keys.
+            // This is a direct connection: keep the normal known_hosts
+            // checks, but don't load user/system config, agent or sibling
+            // certificates. An inaccessible -i must not enable default keys.
             cmd.args([
+                "-F",
+                "none",
+                "-o",
+                "IdentityFile=none",
+                "-o",
+                "CertificateFile=none",
+                "-o",
+                "IdentityAgent=none",
                 "-o",
                 "PreferredAuthentications=publickey",
                 "-o",
@@ -561,6 +582,21 @@ mod tests {
                 assert_eq!(has("-i"), auth != AuthMethod::Password);
                 assert_eq!(has("/example/key file"), auth != AuthMethod::Password);
                 assert_eq!(has("IdentitiesOnly=yes"), auth == AuthMethod::Key);
+                for arg in [
+                    "-F",
+                    "IdentityAgent=none",
+                    "IdentityFile=none",
+                    "CertificateFile=none",
+                ] {
+                    assert_eq!(has(arg), auth == AuthMethod::Key, "{arg} in {auth:?}");
+                }
+                if auth == AuthMethod::Key {
+                    assert!(
+                        cmd.get_argv()
+                            .windows(2)
+                            .any(|w| w[0] == "-F" && w[1] == "none")
+                    );
+                }
                 assert_eq!(
                     has("PreferredAuthentications=publickey"),
                     auth == AuthMethod::Key
@@ -595,6 +631,34 @@ mod tests {
             ..target()
         };
         assert!(ssh_command(&stale_key, &control, false).is_err());
+    }
+
+    #[test]
+    fn explicit_key_uses_one_literal_path_and_does_not_expand_ssh_tokens() {
+        let control = Control::create().unwrap();
+        for path in [
+            "~/key with spaces",
+            "/keys/client",
+            "none",
+            "~other/key",
+            "/keys/%h",
+            "/keys/${KEY}",
+        ] {
+            let target = SshTarget {
+                auth: AuthMethod::Key,
+                identity: Some(path.into()),
+                ..target()
+            };
+            let cmd = ssh_command(&target, &control, false);
+            if matches!(path, "~/key with spaces" | "/keys/client") {
+                let cmd = cmd.unwrap();
+                let args = cmd.get_argv();
+                assert_eq!(args.iter().filter(|arg| *arg == "-i").count(), 1);
+                assert!(args.windows(2).any(|w| w[0] == "-i" && w[1] == path));
+            } else {
+                assert!(cmd.is_err());
+            }
+        }
     }
 
     #[test]
@@ -775,12 +839,13 @@ mod tests {
     }
 
     // Temporary, isolated key and pinned host key from scripts/test-loopback.py.
-    fn loopback_session(retry: bool, no_mux: bool) -> Session {
+    fn loopback_session(retry: bool, no_mux: bool, auth: AuthMethod) -> Session {
         let port = std::env::var("MARS_TEST_PORT")
             .unwrap()
             .parse::<u16>()
             .unwrap();
         let hosts = std::env::var("MARS_TEST_KNOWN_HOSTS").unwrap();
+        let config = std::env::var("MARS_TEST_CONFIG").unwrap();
         let key = PathBuf::from(std::env::var_os("MARS_TEST_IDENTITY").unwrap());
         assert!(std::path::Path::new(&hosts).is_absolute() && key.is_absolute());
         let target = SshTarget {
@@ -788,7 +853,7 @@ mod tests {
             user: Some("mars".into()),
             port: Some(port),
             identity: Some(key),
-            auth: AuthMethod::Key,
+            auth,
         };
         let control = Arc::new(Control::create().unwrap());
         let mut cmd = ssh_command(&target, &control, retry).unwrap();
@@ -806,7 +871,7 @@ mod tests {
             1..1,
             [
                 "-F",
-                "/dev/null",
+                &config,
                 "-o",
                 known_hosts.as_str(),
                 "-o",
@@ -831,6 +896,33 @@ mod tests {
         use crate::reconnect::Reconnect;
 
         let no_mux = std::env::var("MARS_TEST_ALLOW_NO_MUX").as_deref() == Ok("1");
+        // The fixture only accepts the second IdentityFile from its config.
+        // Auto must still be able to use it; explicit Key must fail closed.
+        for method in [AuthMethod::Auto, AuthMethod::Key] {
+            let mut session = loopback_session(false, no_mux, method);
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut output = Vec::new();
+            loop {
+                assert!(Instant::now() < deadline, "timed out checking {method:?}");
+                match session.poll() {
+                    Some(SessionEvent::Output(bytes)) => output.extend(bytes),
+                    Some(SessionEvent::Authenticated) => {
+                        assert!(method == AuthMethod::Auto && !no_mux);
+                    }
+                    Some(SessionEvent::Exited(code)) => {
+                        let auto = method == AuthMethod::Auto;
+                        assert_eq!(code, Some(if auto { 0 } else { 255 }), "{method:?}");
+                        assert_eq!(
+                            String::from_utf8_lossy(&output).contains("MARS-OTHER"),
+                            auto
+                        );
+                        break;
+                    }
+                    Some(SessionEvent::Fault(e)) => panic!("{e}"),
+                    None => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
         let mut policy = Reconnect::default();
         policy.set_enabled(true);
         let mut now = Instant::now();
@@ -840,7 +932,7 @@ mod tests {
             } else {
                 "MARS-READY-OLD"
             };
-            let mut session = loopback_session(retry, no_mux);
+            let mut session = loopback_session(retry, no_mux, AuthMethod::Key);
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut output = Vec::new();
             let (mut auth, mut resized, mut sent) = (false, false, false);

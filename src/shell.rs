@@ -55,6 +55,11 @@ pub(super) struct Mars {
     hosts: HostsView,
     commands: Commands,
     editor: Option<Editor>,
+    closing_editor: Option<Editor>,
+    editor_epoch: u64,
+    editor_focus_first: bool,
+    pane_revision: u64,
+    pub(super) reduce_motion: bool,
     editor_error: Option<String>,
     key_paths: Vec<PathBuf>,
     sidebar: bool,
@@ -80,6 +85,11 @@ impl Mars {
             hosts: HostsView::default(),
             commands: Commands::default(),
             editor: None,
+            closing_editor: None,
+            editor_epoch: 0,
+            editor_focus_first: false,
+            pane_revision: 0,
+            reduce_motion: std::env::var_os("MARS_SSH_REDUCE_MOTION").is_some_and(|x| x == "1"),
             editor_error: None,
             key_paths: vec![],
             sidebar: false,
@@ -100,6 +110,12 @@ impl Mars {
                 app
             }
         }
+    }
+    #[cfg(test)]
+    pub(super) fn empty_demo() -> Self {
+        let mut app = Self::with_profiles(Profiles::default());
+        app.demo_data = true;
+        app
     }
     pub(super) fn demo_hosts() -> Self {
         let groups = ["Production", "Staging", "Personal"]
@@ -150,7 +166,7 @@ impl Mars {
             self.rebuild_rows();
             return true;
         }
-        match profiles::save(&next) {
+        match profiles::save(&self.profiles, &next) {
             Ok(()) => {
                 self.profiles = next;
                 self.rebuild_rows();
@@ -207,6 +223,7 @@ impl Mars {
             pane.connect(ctx);
         }
         self.active = id;
+        self.pane_revision = self.pane_revision.wrapping_add(1);
         self.change_screen(Screen::Terminal, ctx);
     }
     fn switch_tab(&mut self, id: u64, ctx: &Context) {
@@ -225,6 +242,48 @@ impl Mars {
         }
         self.change_screen(Screen::Terminal, ctx);
     }
+    fn close_tab(&mut self, id: u64, ctx: &Context) {
+        if id != self.current_tab {
+            if let Some(i) = self.tabs.iter().position(|tab| tab.id == id) {
+                let tab = self.tabs.remove(i);
+                for pane in pane_ids(&tab.layout) {
+                    self.panes.remove(&pane);
+                }
+                if self.screen == Screen::Terminal {
+                    self.change_screen(Screen::Terminal, ctx);
+                }
+            }
+            return;
+        }
+        let was_terminal = self.screen == Screen::Terminal;
+        for pane in self.current_ids() {
+            self.panes.remove(&pane);
+        }
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, tab)| (tab.id.abs_diff(id), tab.id))
+            .map(|(i, _)| i)
+        {
+            let neighbor = self.tabs.remove(i);
+            self.current_tab = neighbor.id;
+            self.layout = neighbor.layout;
+            self.active = neighbor.active;
+            if was_terminal {
+                self.change_screen(Screen::Terminal, ctx);
+            }
+        } else {
+            let fresh = self.id();
+            self.current_tab = fresh;
+            self.layout = Layout::new(fresh);
+            self.active = fresh;
+            self.panes.insert(fresh, Pane::new());
+            if was_terminal {
+                self.change_screen(Screen::Hosts, ctx);
+            }
+        }
+    }
     fn change_screen(&mut self, screen: Screen, ctx: &Context) {
         self.screen = screen;
         self.commands.cancel();
@@ -236,6 +295,7 @@ impl Mars {
         if screen == Screen::Terminal
             && let Some(p) = self.panes.get_mut(&self.active)
         {
+            p.skip_raw_input = true;
             if p.drafting {
                 p.focus_draft = true;
             } else {
@@ -270,6 +330,9 @@ impl Mars {
             pane.title = p.alias;
             self.panes.insert(new, pane);
             self.active = new;
+            if dock.is_some() {
+                self.pane_revision = self.pane_revision.wrapping_add(1);
+            }
             self.change_screen(Screen::Terminal, ctx);
             return;
         }
@@ -286,6 +349,9 @@ impl Mars {
         pane.connect(ctx);
         self.panes.insert(new, pane);
         self.active = new;
+        if dock.is_some() {
+            self.pane_revision = self.pane_revision.wrapping_add(1);
+        }
         self.change_screen(Screen::Terminal, ctx);
     }
     fn start_tab(&mut self, id: PaneId) {
@@ -338,6 +404,7 @@ impl Mars {
                     if self.layout.split(id, new, axis) {
                         self.panes.insert(new, Pane::new());
                         self.active = new;
+                        self.pane_revision = self.pane_revision.wrapping_add(1);
                         self.screen = Screen::Terminal;
                     }
                 }
@@ -345,23 +412,13 @@ impl Mars {
             Action::Close(id) => {
                 if self.layout.remove(id) {
                     self.panes.remove(&id);
+                    self.pane_revision = self.pane_revision.wrapping_add(1);
                     if self.active == id {
                         self.active = self.current_ids()[0];
+                        self.change_screen(Screen::Terminal, ctx);
                     }
                 } else if self.current_ids() == [id] {
-                    self.panes.remove(&id);
-                    if let Some(tab) = self.tabs.pop() {
-                        self.layout = tab.layout;
-                        self.active = tab.active;
-                        self.current_tab = tab.id;
-                    } else {
-                        let new = self.id();
-                        self.layout = Layout::new(new);
-                        self.active = new;
-                        self.current_tab = new;
-                        self.panes.insert(new, Pane::new());
-                    }
-                    self.change_screen(Screen::Hosts, ctx);
+                    self.close_tab(self.current_tab, ctx);
                 }
             }
             Action::Save(p) => {
@@ -427,15 +484,41 @@ impl Mars {
         }
         self.connected_aliases = now.into_iter().map(str::to_string).collect();
     }
+    fn show_editor(&mut self, editor: Editor) {
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
+        self.editor_focus_first = true;
+        self.editor_error = None;
+        self.closing_editor = None;
+        self.commands.cancel();
+        self.editor = Some(editor);
+    }
+    fn finish_editor(&mut self, editor: Editor, ctx: &Context) {
+        self.editor_error = None;
+        self.closing_editor = Some(editor);
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id)
+            }
+        });
+        if self.screen == Screen::Terminal
+            && let Some(pane) = self.panes.get_mut(&self.active)
+        {
+            pane.skip_raw_input = true;
+            if pane.drafting {
+                pane.focus_draft = true;
+            } else {
+                pane.focus_terminal = true;
+            }
+        }
+        ctx.request_repaint();
+    }
     fn edit_host(&mut self, old: Option<String>, form: Form) {
         self.key_paths = if self.demo_data {
             vec![]
         } else {
             keys::discover()
         };
-        self.editor_error = None;
-        self.commands.cancel();
-        self.editor = Some(Editor::Host { old, form });
+        self.show_editor(Editor::Host { old, form });
     }
     fn host_action(&mut self, action: HostAction, ctx: &Context) {
         match action {
@@ -467,20 +550,16 @@ impl Mars {
                     self.edit_host(None, f);
                 }
             }
-            HostAction::Delete(a) => self.editor = Some(Editor::RemoveHost(a)),
-            HostAction::NewGroup => {
-                self.editor = Some(Editor::Group {
-                    old: None,
-                    name: String::new(),
-                })
-            }
-            HostAction::RenameGroup(name) => {
-                self.editor = Some(Editor::Group {
-                    old: Some(name.clone()),
-                    name,
-                })
-            }
-            HostAction::DeleteGroup(name) => self.editor = Some(Editor::RemoveGroup(name)),
+            HostAction::Delete(a) => self.show_editor(Editor::RemoveHost(a)),
+            HostAction::NewGroup => self.show_editor(Editor::Group {
+                old: None,
+                name: String::new(),
+            }),
+            HostAction::RenameGroup(name) => self.show_editor(Editor::Group {
+                old: Some(name.clone()),
+                name,
+            }),
+            HostAction::DeleteGroup(name) => self.show_editor(Editor::RemoveGroup(name)),
             HostAction::ToggleStar(a) => {
                 let mut next = self.profiles.clone();
                 if next.toggle_star(&a) {
@@ -523,7 +602,7 @@ impl Mars {
             }
         }
     }
-    fn take_commands(&mut self, ctx: &Context) -> Option<Command> {
+    fn take_commands(&mut self, ctx: &Context) -> Option<(Command, String)> {
         let focused = ctx.memory(|m| m.focused());
         let terminal_lock = self.screen == Screen::Terminal
             && self.panes.get(&self.active).is_some_and(|p| {
@@ -535,12 +614,31 @@ impl Mars {
             && !terminal_lock
             && !egui::Popup::is_any_open(ctx)
             && (!ctx.wants_keyboard_input() || self.commands.active());
-        ctx.input_mut(|input| self.commands.input(&mut input.events, allowed))
+        let mut initial = String::new();
+        ctx.input_mut(|input| {
+            self.commands
+                .input_with_editor_text(&mut input.events, allowed, Some(&mut initial))
+        })
+        .map(|cmd| (cmd, initial))
     }
     fn draw_editor(&mut self, ctx: &Context) {
-        let Some(mut editor) = self.editor.take() else {
+        let open = self.editor.is_some();
+        let progress = motion::slide(ctx, "host-editor-slide", open);
+        if !open && progress <= 0.0 {
+            self.closing_editor = None;
+            return;
+        }
+        // Keep a disabled visual sheet while it slides out; it never
+        // changes the space allocated to the terminal or its PTY grid.
+        let Some(mut editor) = (if open {
+            self.editor.take()
+        } else {
+            self.closing_editor.take()
+        }) else {
             return;
         };
+        // Keyboard ownership starts when the editor opens, not when it becomes visible.
+        let focus_first = open && std::mem::take(&mut self.editor_focus_first);
         let mut keep = true;
         let mut commit = false;
         let heading = match &editor {
@@ -551,121 +649,226 @@ impl Mars {
             Editor::RemoveHost(_) => "Remove host",
             Editor::RemoveGroup(_) => "Remove group",
         };
-        egui::SidePanel::right("host-editor")
-            .default_width(345.0)
-            .min_width(290.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::same(18)),
-            )
+        let viewport = ctx.content_rect();
+        let width = (viewport.width() - 32.).clamp(280., 365.);
+        let y = viewport.top() + 52.;
+        let height = (viewport.bottom() - 42. - y).max(130.);
+        let x = viewport.right() - width * progress;
+        let sheet = Rect::from_min_size(pos2(x, y), vec2(width, height));
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("editor-dim"),
+        ))
+        .rect_filled(
+            Rect::from_min_max(pos2(viewport.left(), y), pos2(viewport.right(), y + height)),
+            0.,
+            Color32::from_black_alpha((70. * progress) as u8),
+        );
+        egui::Area::new(egui::Id::new(("host-editor", self.editor_epoch)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(sheet.min)
+            .default_size(sheet.size())
+            .constrain(false)
+            .movable(false)
+            .interactable(open)
+            .enabled(open)
+            .fade_in(false)
             .show(ctx, |ui| {
-                ui.heading(heading);
-                ui.add_space(12.);
-                let body_height = (ui.available_height() - 76.).max(60.);
-                egui::ScrollArea::vertical()
-                    .id_salt("host-editor-fields")
-                    .max_height(body_height)
-                    .show(ui, |ui| match &mut editor {
-                        Editor::Host { form, .. } => {
-                            form_text(ui, "Alias", &mut form.label, "e.g. fra-01");
-                            form_text(ui, "Address", &mut form.host, "Hostname or IP address");
-                            form_text(ui, "User", &mut form.user, "SSH configuration default");
-                            form_text(ui, "Port", &mut form.port, "22");
-                            ui.label("Group");
-                            egui::ComboBox::from_id_salt("group-field")
-                                .selected_text(form.group.as_deref().unwrap_or("Ungrouped"))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut form.group, None, "Ungrouped");
-                                    for group in &self.profiles.groups {
-                                        ui.selectable_value(
-                                            &mut form.group,
-                                            Some(group.clone()),
-                                            group,
-                                        );
+                ui.set_min_size(sheet.size());
+                ui.set_clip_rect(viewport.intersect(sheet));
+                ui.painter().rect_filled(sheet, 6., PANEL);
+                ui.painter().rect_stroke(
+                    sheet,
+                    6.,
+                    egui::Stroke::new(1.0_f32, HAZE),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = sheet.shrink(16.);
+                let header = Rect::from_min_size(inner.min, vec2(inner.width(), 32.));
+                ui.scope_builder(UiBuilder::new().id_salt("header").max_rect(header), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.heading(heading);
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            let close = ui
+                                .add_sized([34., 29.], egui::Button::new("×"))
+                                .on_hover_text("Close editor (Esc)");
+                            close.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    open,
+                                    "Close editor",
+                                )
+                            });
+                            if close.clicked() {
+                                keep = false;
+                            }
+                        });
+                    });
+                });
+                let footer_top = inner.bottom() - 66.;
+                let body = Rect::from_min_max(
+                    pos2(inner.left(), header.bottom() + 10.),
+                    pos2(inner.right(), footer_top - 6.),
+                );
+                let body_height = body.height().max(40.);
+                ui.scope_builder(UiBuilder::new().id_salt("body").max_rect(body), |ui| {
+                    ui.set_clip_rect(viewport.intersect(sheet).intersect(body));
+                    egui::ScrollArea::vertical()
+                        .id_salt("host-editor-fields")
+                        .animated(!self.reduce_motion)
+                        .max_height(body_height)
+                        .show(ui, |ui| match &mut editor {
+                            Editor::Host { form, .. } => {
+                                let alias = form_text(ui, "Alias", &mut form.label, "e.g. fra-01");
+                                if focus_first {
+                                    alias.request_focus();
+                                }
+                                form_text(ui, "Address", &mut form.host, "Hostname or IP address");
+                                let user_hint = if form.auth == AuthMethod::Key {
+                                    "Local username"
+                                } else {
+                                    "SSH configuration default"
+                                };
+                                form_text(ui, "User", &mut form.user, user_hint);
+                                form_text(ui, "Port", &mut form.port, "22");
+                                let group_label = ui.label("Group");
+                                let group = egui::ComboBox::from_id_salt("group-field")
+                                    .selected_text(form.group.as_deref().unwrap_or("Ungrouped"))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut form.group, None, "Ungrouped");
+                                        for group in &self.profiles.groups {
+                                            ui.selectable_value(
+                                                &mut form.group,
+                                                Some(group.clone()),
+                                                group,
+                                            );
+                                        }
+                                    });
+                                reveal_field(ui, &group_label, &group.response);
+                                ui.add_space(8.);
+                                let auth_label = ui.label("Authentication");
+                                ui.horizontal_wrapped(|ui| {
+                                    for (auth, label) in [
+                                        (AuthMethod::Auto, "SSH config"),
+                                        (AuthMethod::Key, "SSH key"),
+                                        (AuthMethod::Password, "Password"),
+                                    ] {
+                                        let choice =
+                                            ui.selectable_value(&mut form.auth, auth, label);
+                                        reveal_field(ui, &auth_label, &choice);
                                     }
                                 });
-                            ui.add_space(8.);
-                            ui.label("Authentication");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.selectable_value(&mut form.auth, AuthMethod::Auto, "SSH config");
-                                ui.selectable_value(&mut form.auth, AuthMethod::Key, "SSH key");
-                                ui.selectable_value(
-                                    &mut form.auth,
-                                    AuthMethod::Password,
-                                    "Password",
-                                );
-                            });
-                            if form.auth == AuthMethod::Password {
-                                ui.label(
+                                if form.auth == AuthMethod::Password {
+                                    ui.label(
                                     RichText::new(
                                         "Enter the password in the SSH terminal. It is not saved.",
                                     )
                                     .color(SOFT),
                                 );
-                            } else {
-                                form_text(
-                                    ui,
-                                    "Identity file",
-                                    &mut form.identity,
-                                    "Local private-key path",
-                                );
-                                egui::ComboBox::from_id_salt("identity-picker")
-                                    .selected_text("Pick a key from ~/.ssh")
-                                    .show_ui(ui, |ui| {
-                                        if self.key_paths.is_empty() {
-                                            ui.label("No local key candidates found");
-                                        }
-                                        for p in &self.key_paths {
-                                            let key =
-                                                p.file_name().unwrap_or_default().to_string_lossy();
-                                            if ui
-                                                .button(key)
-                                                .on_hover_text(p.to_string_lossy())
-                                                .clicked()
-                                            {
-                                                form.identity = p.to_string_lossy().into_owned();
-                                                form.auth = AuthMethod::Key;
+                                } else {
+                                    if form.auth == AuthMethod::Key {
+                                        ui.label(RichText::new(
+                                            "Direct only. Enter the actual host, user and port. SSH config and agent are ignored. For aliases or jump hosts, choose SSH config.",
+                                        ).color(MINT));
+                                    }
+                                    form_text(
+                                        ui,
+                                        "Identity file",
+                                        &mut form.identity,
+                                        if form.auth == AuthMethod::Key {
+                                            "/path/to/key or ~/.ssh/key"
+                                        } else {
+                                            "Local private-key path"
+                                        },
+                                    );
+                                    let picker = egui::ComboBox::from_id_salt("identity-picker")
+                                        .selected_text("Pick a key from ~/.ssh")
+                                        .show_ui(ui, |ui| {
+                                            if self.key_paths.is_empty() {
+                                                ui.label("No local key candidates found");
                                             }
-                                        }
-                                    });
+                                            for p in &self.key_paths {
+                                                let key = p
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy();
+                                                if ui
+                                                    .button(key)
+                                                    .on_hover_text(p.to_string_lossy())
+                                                    .clicked()
+                                                {
+                                                    form.identity =
+                                                        p.to_string_lossy().into_owned();
+                                                    form.auth = AuthMethod::Key;
+                                                }
+                                            }
+                                        });
+                                    if picker.response.gained_focus() {
+                                        picker.response.scroll_to_me(None);
+                                    }
+                                }
                             }
-                        }
-                        Editor::Group { name, .. } => {
-                            form_text(ui, "Group name", name, "e.g. Production")
-                        }
-                        Editor::RemoveHost(a) => {
-                            ui.label(format!(
-                                "Remove {a} from saved hosts? Existing sessions stay open."
-                            ));
-                        }
-                        Editor::RemoveGroup(a) => {
-                            ui.label(format!("Remove {a}? Its hosts move to Ungrouped."));
-                        }
-                    });
-                if let Some(error) = &self.editor_error {
-                    ui.label(RichText::new(error).color(layout::ERROR));
-                }
-                ui.add_space(14.);
-                ui.horizontal(|ui| {
-                    commit = ui
-                        .button(
-                            RichText::new(
+                            Editor::Group { name, .. } => {
+                                let group = form_text(ui, "Group name", name, "e.g. Production");
+                                if focus_first {
+                                    group.request_focus();
+                                }
+                            }
+                            Editor::RemoveHost(a) => {
+                                ui.label(format!(
+                                    "Remove {a} from saved hosts? Existing sessions stay open."
+                                ));
+                            }
+                            Editor::RemoveGroup(a) => {
+                                ui.label(format!("Remove {a}? Its hosts move to Ungrouped."));
+                            }
+                        });
+                });
+                let footer = Rect::from_min_max(pos2(inner.left(), footer_top), inner.max);
+                ui.scope_builder(UiBuilder::new().id_salt("footer").max_rect(footer), |ui| {
+                    let error_rect = Rect::from_min_size(footer.min, vec2(footer.width(), 22.));
+                    if let Some(error) = &self.editor_error {
+                        ui.put(
+                            error_rect,
+                            egui::Label::new(RichText::new(error).size(12.).color(layout::ERROR))
+                                .truncate(),
+                        )
+                        .on_hover_text(error);
+                    }
+                    let row =
+                        Rect::from_min_max(pos2(footer.left(), footer.top() + 29.), footer.max);
+                    ui.scope_builder(UiBuilder::new().id_salt("buttons").max_rect(row), |ui| {
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            let label =
                                 if matches!(editor, Editor::RemoveHost(_) | Editor::RemoveGroup(_))
                                 {
                                     "Remove"
                                 } else {
                                     "Save"
-                                },
-                            )
-                            .strong(),
-                        )
-                        .clicked();
-                    if ui.button("Cancel").clicked() {
-                        keep = false;
-                    }
+                                };
+                            commit = ui
+                                .add_sized(
+                                    [88., 32.],
+                                    egui::Button::new(
+                                        RichText::new(label).strong().color(layout::ON_ACCENT),
+                                    )
+                                    .fill(MINT),
+                                )
+                                .clicked();
+                            if ui
+                                .add_sized([76., 32.], egui::Button::new("Cancel"))
+                                .clicked()
+                            {
+                                keep = false;
+                            }
+                        });
+                    });
                 });
             });
+        if !open {
+            self.closing_editor = Some(editor);
+            return;
+        }
         if commit {
             let mut next = self.profiles.clone();
             let result = match &editor {
@@ -710,9 +913,10 @@ impl Mars {
                 Err(error) => self.editor_error = Some(error),
             }
         }
-        self.editor = keep.then_some(editor);
-        if !keep {
-            self.editor_error = None;
+        if keep {
+            self.editor = Some(editor);
+        } else {
+            self.finish_editor(editor, ctx);
         }
     }
 }
@@ -733,14 +937,23 @@ fn pane_ids(layout: &Layout) -> Vec<PaneId> {
     ids
 }
 
-fn form_text(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
-    ui.label(RichText::new(label).size(13.));
-    ui.add(
+fn form_text(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
+    let label = ui.label(RichText::new(label).size(13.));
+    let response = ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
             .desired_width(f32::INFINITY),
     );
+    reveal_field(ui, &label, &response);
     ui.add_space(8.);
+    response
+}
+
+// Keep the label visible on Shift+Tab, without fighting subsequent wheel scrolling.
+fn reveal_field(ui: &Ui, label: &egui::Response, field: &egui::Response) {
+    if field.gained_focus() {
+        ui.scroll_to_rect(label.rect.union(field.rect), None);
+    }
 }
 
 pub(super) fn load_fonts(ctx: &Context) {
@@ -798,12 +1011,28 @@ impl eframe::App for Mars {
                 self.persist(next);
             }
         }
-        if let Some(cmd) = self.take_commands(ctx) {
+        motion::set_reduced(ctx, self.reduce_motion);
+        self.hosts.set_reduce_motion(self.reduce_motion);
+        let editor_at_frame_start = self.editor.is_some();
+        if editor_at_frame_start
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+            && let Some(editor) = self.editor.take()
+        {
+            self.finish_editor(editor, ctx);
+        } else if let Some((cmd, initial)) = self.take_commands(ctx) {
             self.run_command(cmd, ctx);
+            match &mut self.editor {
+                Some(Editor::Host { form, .. }) => form.label.push_str(&initial),
+                Some(Editor::Group { name, .. }) => name.push_str(&initial),
+                _ => {}
+            }
         }
-        let chrome_blocked = self.editor.is_some() || self.commands.active();
+        let chrome_blocked =
+            editor_at_frame_start || self.editor.is_some() || self.commands.active();
         let mut screen = None;
         let mut tab = None;
+        let mut close_tab = None;
         let mut actions = vec![];
         let mut tab_rows: Vec<(u64, String, bool)> = self
             .tabs
@@ -855,15 +1084,36 @@ impl eframe::App for Mars {
                             ui.horizontal_centered(|ui| {
                                 for (id, name, on) in &tab_rows {
                                     ui.separator();
-                                    if tab_button(
-                                        ui,
-                                        name,
-                                        self.screen == Screen::Terminal && *id == self.current_tab,
-                                        Some(*on),
-                                        bar_bottom,
-                                    ) {
-                                        tab = Some(*id);
-                                    }
+                                    ui.push_id(("session-tab", id), |ui| {
+                                        ui.horizontal_centered(|ui| {
+                                            if tab_button(
+                                                ui,
+                                                name,
+                                                self.screen == Screen::Terminal
+                                                    && *id == self.current_tab,
+                                                Some(*on),
+                                                bar_bottom,
+                                            ) {
+                                                tab = Some(*id);
+                                            }
+                                            let close = ui
+                                                .add_sized(
+                                                    [22., 25.],
+                                                    egui::Button::new("×").frame(false),
+                                                )
+                                                .on_hover_text(format!("Close tab: {name}"));
+                                            close.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    !chrome_blocked,
+                                                    format!("Close tab: {name}"),
+                                                )
+                                            });
+                                            if close.clicked() {
+                                                close_tab = Some(*id);
+                                            }
+                                        });
+                                    });
                                 }
                                 if ui
                                     .button("+")
@@ -884,12 +1134,23 @@ impl eframe::App for Mars {
                     });
                 });
             });
+        // egui turns Enter on a focused tab-strip button into a click without
+        // consuming the key. Claim that activation before the screen change
+        // releases focus and the Hosts table sees this same frame.
+        if (screen.is_some() || close_tab.is_some() || tab.is_some())
+            && ctx.memory(|m| m.focused().is_some())
+        {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+        }
         if let Some(s) = screen {
             self.change_screen(s, ctx);
         }
-        if let Some(id) = tab {
+        if let Some(id) = close_tab {
+            self.close_tab(id, ctx);
+        } else if let Some(id) = tab {
             self.switch_tab(id, ctx);
         }
+
         egui::TopBottomPanel::bottom("mars-status")
             .exact_height(40.)
             .frame(
@@ -919,7 +1180,6 @@ impl eframe::App for Mars {
                     });
                 });
             });
-        self.draw_editor(ctx);
         self.sync_connected_rows();
         self.hosts.set_groups(&self.profiles.groups);
         let split = self
@@ -929,7 +1189,7 @@ impl eframe::App for Mars {
             .map(|p| p.title.clone());
         self.hosts.set_split_target(split);
         let mut host_action = None;
-        if !narrow || (self.sidebar && self.editor.is_none()) {
+        if !narrow || self.sidebar {
             egui::SidePanel::left("mars-host-tree")
                 .exact_width(if narrow { 220. } else { 264. })
                 .frame(
@@ -948,9 +1208,12 @@ impl eframe::App for Mars {
         let mut fill_empty = None;
         let mut swap = None;
         let pane_count = self.current_ids().len();
-        let modal = self.editor.is_some() || self.commands.active();
+        let modal = chrome_blocked || self.editor.is_some() || self.commands.active();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(TERM)).show(ctx,|ui|{
             let work=ui.available_rect_before_wrap();
+            let key=(self.screen,if self.screen==Screen::Terminal {self.current_tab}else{0});
+            let (prior,view_alpha)=motion::crossfade(ctx,"workspace-view",key);
+            let (_,split_alpha)=motion::crossfade(ctx,"split-revision",self.pane_revision);
             match self.screen{
                 Screen::Hosts=>{
                     if modal {ui.disable();}
@@ -974,6 +1237,11 @@ impl eframe::App for Mars {
                         rects.push((id,rect));
                         if let Some(pane)=panes.get_mut(&id){pane.ui(ui,rect,PaneView{id,active:id==active&&!modal,multiple:pane_count>1,now},&mut actions);}
                     });
+                    if split_alpha < 1.0 {
+                        for (_,rect) in &rects {
+                            ui.painter().rect_stroke(rect.shrink(1.),6.,egui::Stroke::new(1.0_f32,MINT.gamma_multiply((1.-split_alpha)*0.58)),egui::StrokeKind::Inside);
+                        }
+                    }
                     if !modal && let Some(point)=ctx.input(|i|i.pointer.latest_pos())
                         && let Some((id,rect))=layout::pane_at(&rects,point)
                     {
@@ -1008,9 +1276,14 @@ impl eframe::App for Mars {
                             ui.label("Space opens commands outside terminal and text inputs.");
                             ui.label("Ctrl+Shift+C / V copy and paste. OpenSSH passwords are never saved.");
                             ui.label("Optional licensed fonts can be selected with MARS_SSH_UI_FONT and MARS_SSH_MONO_FONT.");
+                            ui.add_space(12.);
+                            ui.checkbox(&mut self.reduce_motion, "Reduce motion").on_hover_text("Disable animated transitions for this session");
                         }
                     });
                 }
+            }
+            if prior.is_some() && view_alpha<1. {
+                ui.painter().rect_filled(work,0.,Color32::from_rgba_unmultiplied(23,23,22,((1.-view_alpha)*68.) as u8));
             }
         });
         if let Some(a) = host_action {
@@ -1022,19 +1295,27 @@ impl eframe::App for Mars {
         if let Some((alias, id)) = fill_empty {
             self.open_in_empty(&alias, id, ctx);
         }
-        if let Some((a, b)) = swap {
-            self.layout.swap(a, b);
+        if let Some((a, b)) = swap
+            && self.layout.swap(a, b)
+        {
+            self.pane_revision = self.pane_revision.wrapping_add(1);
         }
         for a in actions {
             self.perform(a, ctx);
         }
-        if self.commands.active() {
+        self.draw_editor(ctx);
+        let commands_open = self.commands.active() && self.editor.is_none();
+        let command_alpha = motion::slide(ctx, "commands-menu", commands_open);
+        if commands_open || command_alpha > 0. {
             let mut picked = None;
             egui::Window::new("Commands")
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .collapsible(false)
                 .resizable(false)
+                .enabled(commands_open)
+                .fade_in(false)
                 .show(ctx, |ui| {
+                    ui.set_opacity(command_alpha);
                     for (key, cmd) in Command::ALL {
                         let title = match cmd {
                             Command::AddHost => "Add host",
@@ -1068,8 +1349,12 @@ fn tab_button(
     let area = ui.horizontal_centered(|ui| {
         if let Some(on) = connected {
             let (dot, _) = ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
-            ui.painter()
-                .circle_filled(dot.center(), 4., if on { ONLINE } else { HAZE });
+            let level = motion::highlight(ui.ctx(), ("tab-dot", ui.id()), on);
+            ui.painter().circle_filled(
+                dot.center(),
+                4.,
+                egui::lerp(egui::Rgba::from(HAZE)..=egui::Rgba::from(ONLINE), level),
+            );
         }
         let width = ui
             .fonts_mut(|f| {
@@ -1088,10 +1373,11 @@ fn tab_button(
         .on_hover_text(name)
     });
     let r = area.response.rect;
-    if active {
+    let level = motion::highlight(ui.ctx(), ("tab-underline", ui.id(), name), active);
+    if level > 0. {
         ui.painter().line_segment(
             [pos2(r.left(), bar_bottom), pos2(r.right(), bar_bottom)],
-            egui::Stroke::new(3.0_f32, MINT),
+            egui::Stroke::new(3.0_f32, MINT.gamma_multiply(level)),
         );
     }
     area.inner.clicked()

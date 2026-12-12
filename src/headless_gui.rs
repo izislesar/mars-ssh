@@ -19,7 +19,9 @@ impl Desktop {
         Self::with_app(app)
     }
 
-    fn with_app(app: Mars) -> Self {
+    fn with_app(mut app: Mars) -> Self {
+        // Input regression tests do not depend on the machine's animation preference.
+        app.reduce_motion = false;
         let ctx = Context::default();
         layout::apply_theme(&ctx);
         let mut d = Self {
@@ -71,6 +73,18 @@ impl Desktop {
         let meshes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         assert!(!meshes.is_empty(), "the workspace did not render");
         output.platform_output.commands
+    }
+
+    fn visible(&self, label: &str) -> bool {
+        self.labels.iter().any(|(s, _)| s == label)
+    }
+
+    fn settle(&mut self) {
+        // egui advances the virtual clock by 1/60 s per RawInput without
+        // sleeping. Leave the 180 ms transition and the next layout pass time.
+        for _ in 0..14 {
+            self.paint(vec![]);
+        }
     }
 
     fn position(&mut self, label: &str, index: usize) -> Pos2 {
@@ -300,3 +314,6 @@ fn enter_in_new_split_cannot_submit_old_pane_draft() {
 
 #[path = "headless_v02.rs"]
 mod headless_v02;
+
+#[path = "headless_v022.rs"]
+mod headless_v022;

@@ -12,7 +12,12 @@ use alacritty_terminal::{
     index::{Column, Point, Side},
     selection::{Selection, SelectionType},
     term::viewport_to_point,
-    term::{Config, Osc52, TermMode, cell::Flags, color::Colors, point_to_viewport},
+    term::{
+        Config, Osc52, TermMode,
+        cell::{Flags, LineLength},
+        color::Colors,
+        point_to_viewport,
+    },
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 use eframe::egui::{self, Color32, Event, Key, Modifiers, Rect, Ui, vec2};
@@ -218,7 +223,13 @@ impl Terminal {
                 line.clear();
             }
         }
-        out.push_str(line.trim_end_matches(' '));
+        // A partial final row may end inside the text. In that case even
+        // spaces at the selection boundary are content, not grid padding.
+        if selected.is_some_and(|s| s.end.column < grid[s.end.line].line_length()) {
+            out.push_str(&line);
+        } else {
+            out.push_str(line.trim_end_matches(' '));
+        }
         out.truncate(out.trim_end_matches('\n').len());
         out
     }
@@ -673,6 +684,38 @@ mod tests {
             assert_eq!(t.paste(s), None);
             assert_eq!(t.on_input(&Event::Text(s.into())), None);
         }
+    }
+
+    #[test]
+    fn selection_preserves_spaces_before_content_but_not_grid_padding() {
+        let mut t = Terminal::new(12, 2);
+        t.feed(b"abc   def\r\nxy");
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(108., 38.));
+        let at = |r, c| cell_rect(rect, r, c, 1).center();
+
+        t.select(rect, at(0, 0), at(0, 5));
+        assert_eq!(t.copy_text().as_bytes(), b"abc   ");
+        t.select(rect, at(0, 5), at(0, 3));
+        assert_eq!(t.copy_text(), "   ");
+        t.select(rect, at(0, 6), at(1, 8));
+        assert_eq!(t.copy_text(), "def\nxy");
+        t.clear_selection();
+        assert_eq!(t.copy_text(), "abc   def\nxy");
+    }
+
+    #[test]
+    fn selection_preserves_spaces_across_soft_wraps() {
+        let mut t = Terminal::new(6, 2);
+        t.feed(b"abc   def");
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(54., 38.));
+        let at = |r, c| cell_rect(rect, r, c, 1).center();
+
+        t.select(rect, at(0, 0), at(0, 4));
+        assert_eq!(t.copy_text(), "abc  ");
+        t.select(rect, at(0, 0), at(1, 1));
+        assert_eq!(t.copy_text(), "abc   de");
+        t.clear_selection();
+        assert_eq!(t.copy_text(), "abc   def");
     }
 
     #[test]

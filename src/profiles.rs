@@ -292,8 +292,9 @@ pub fn load() -> Result<Profiles, String> {
     read_profiles(&directory()?)
 }
 
-pub fn save(profiles: &Profiles) -> Result<(), String> {
-    write_profiles(&directory()?, profiles)
+/// Commit the edit from the caller's previous snapshot to its proposed one.
+pub fn save(base: &Profiles, next: &Profiles) -> Result<(), String> {
+    apply_change(&directory()?, base, next)
 }
 
 fn read_profiles(dir: &Path) -> Result<Profiles, String> {
@@ -318,21 +319,124 @@ fn read_profiles(dir: &Path) -> Result<Profiles, String> {
     Ok(book)
 }
 
-fn write_profiles(dir: &Path, profiles: &Profiles) -> Result<(), String> {
-    profiles.validate()?;
-    // A previous load error must not turn a later save into silent data loss.
-    read_profiles(dir)?;
-    let bytes = toml::to_string_pretty(profiles)
+const CONFLICT: &str = "Profiles changed elsewhere. Nothing saved; restart Mars and retry.";
+
+/// Apply only the changes made in this instance. Never refresh an open
+/// editor's baseline implicitly: that would hide a later write conflict.
+fn merge_changes(base: &Profiles, next: &Profiles, mut disk: Profiles) -> Result<Profiles, String> {
+    if disk == *base {
+        return Ok(next.clone());
+    }
+
+    // Names are the stable identifiers. A rename is a removal and an addition.
+    // Do not call remove_group: that would silently detach newer members.
+    for name in base.groups.iter().filter(|g| !next.groups.contains(g)) {
+        let index = disk.group_index(name).map_err(|_| CONFLICT)?;
+        disk.groups.remove(index);
+    }
+    for name in next.groups.iter().filter(|g| !base.groups.contains(g)) {
+        disk.add_group(name).map_err(|_| CONFLICT)?;
+    }
+
+    for old in &base.profiles {
+        match next.get(&old.alias) {
+            Some(updated) if updated == old => continue,
+            Some(updated) => {
+                let current = disk.get_mut(&old.alias).ok_or(CONFLICT)?;
+                merge_host(old, updated, current)?;
+            }
+            None => {
+                if disk.get(&old.alias) != Some(old) {
+                    return Err(CONFLICT.into());
+                }
+                disk.remove(&old.alias);
+            }
+        }
+    }
+    for new in &next.profiles {
+        if base.get(&new.alias).is_none() {
+            if disk.get(&new.alias).is_some() {
+                return Err(CONFLICT.into());
+            }
+            disk.profiles.push(new.clone());
+        }
+    }
+
+    // For example, a deleted group may now have a new member in another window.
+    disk.validate().map_err(|_| CONFLICT)?;
+    Ok(disk)
+}
+
+fn merge_host(old: &Profile, updated: &Profile, current: &mut Profile) -> Result<(), String> {
+    // Successful logins update a timestamp, not the connection settings.
+    let latest = updated.last_connected.max(current.last_connected);
+    let mut expected = old.clone();
+    expected.last_connected = current.last_connected;
+    if *current == expected || *current == *updated {
+        *current = updated.clone();
+    } else {
+        // A login may race a star or group change, but never attach it to a
+        // different SSH target that happens to have the same alias.
+        expected.group.clone_from(&current.group);
+        expected.starred = current.starred;
+        let mut login = old.clone();
+        login.last_connected = updated.last_connected;
+        if *current != expected || *updated != login {
+            return Err(CONFLICT.into());
+        }
+    }
+    current.last_connected = latest;
+    Ok(())
+}
+
+fn apply_change(dir: &Path, base: &Profiles, next: &Profiles) -> Result<(), String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+
+    next.validate()?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("Cannot create the profiles directory: {e}"))?;
+    // Lock the stable directory inode, not profiles.toml: rename replaces
+    // the file inode. Keep this fd open through the final fsync.
+    let guard = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("Cannot open the profiles directory: {e}"))?;
+    // A competing save is usually over in a few milliseconds. Never block
+    // the UI indefinitely if another process stalls while holding the lock.
+    let mut retries = [1, 2, 4, 8].into_iter();
+    loop {
+        match flock(&guard, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::AGAIN) => {
+                let ms = retries
+                    .next()
+                    .ok_or("Profiles are busy. Nothing saved; retry shortly.")?;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(format!("Cannot lock the profiles directory: {e}")),
+        }
+    }
+    let result = commit_locked(dir, base, next);
+    // A concurrently spawned child can briefly inherit the fd before exec.
+    // Unlock the open file description now rather than waiting for its last close.
+    let _ = flock(&guard, FlockOperation::Unlock);
+    result
+}
+
+fn commit_locked(dir: &Path, base: &Profiles, next: &Profiles) -> Result<(), String> {
+    let merged = merge_changes(base, next, read_profiles(dir)?)?;
+    let bytes = toml::to_string_pretty(&merged)
         .map_err(|_| "Cannot encode profiles.toml. Check the key file paths.")?;
     atomic_write(dir, bytes.as_bytes()).map_err(|e| format!("Cannot save profiles.toml: {e}"))
 }
 
 fn atomic_write(dir: &Path, data: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
     let (tmp, mut file) = loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".profiles.{}.{n}.tmp", std::process::id()));
@@ -435,7 +539,7 @@ mod tests {
                 },
             )
             .unwrap();
-        write_profiles(&dir, &profiles).unwrap();
+        apply_change(&dir, &Profiles::default(), &profiles).unwrap();
         let path = dir.join("profiles.toml");
         assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
@@ -447,18 +551,18 @@ mod tests {
     fn replacement_is_atomic_and_invalid_input_preserves_previous_data() {
         use std::io::Read;
         let scratch = Temp::new();
-        write_profiles(&scratch.0, &book()).unwrap();
+        apply_change(&scratch.0, &Profiles::default(), &book()).unwrap();
         let path = scratch.0.join("profiles.toml");
         let mut old = File::open(&path).unwrap();
         let mut invalid = book();
         invalid.profiles[0].host = "ssh://user:secret@server".into();
         assert!(
-            !write_profiles(&scratch.0, &invalid)
+            !apply_change(&scratch.0, &book(), &invalid)
                 .unwrap_err()
                 .contains("secret")
         );
         assert_eq!(read_profiles(&scratch.0).unwrap(), book());
-        write_profiles(&scratch.0, &Profiles::default()).unwrap();
+        apply_change(&scratch.0, &book(), &Profiles::default()).unwrap();
         let mut old_data = String::new();
         old.read_to_string(&mut old_data).unwrap();
         assert!(old_data.contains("db-lab"));
@@ -475,7 +579,7 @@ mod tests {
         ] {
             fs::write(scratch.0.join("profiles.toml"), text).unwrap();
             assert!(!read_profiles(&scratch.0).unwrap_err().contains("secret"));
-            assert!(write_profiles(&scratch.0, &book()).is_err());
+            assert!(apply_change(&scratch.0, &Profiles::default(), &book()).is_err());
             assert_eq!(
                 fs::read_to_string(scratch.0.join("profiles.toml")).unwrap(),
                 text
@@ -490,11 +594,11 @@ mod tests {
         fs::write(&file, "profiles=[]").unwrap();
         symlink(&file, scratch.0.join("profiles.toml")).unwrap();
         assert!(read_profiles(&scratch.0).is_err());
-        assert!(write_profiles(&scratch.0, &Profiles::default()).is_err());
+        assert!(apply_change(&scratch.0, &Profiles::default(), &Profiles::default()).is_err());
         let link = scratch.0.join("app");
         symlink(&scratch.0, &link).unwrap();
         assert!(read_profiles(&link).is_err());
-        assert!(write_profiles(&link, &Profiles::default()).is_err());
+        assert!(apply_change(&link, &Profiles::default(), &Profiles::default()).is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), "profiles=[]");
     }
 
@@ -535,7 +639,7 @@ identity = ""
         assert_eq!(loaded.get("db (2)").unwrap().host, "db-prod");
         assert_eq!(loaded.get("db (3)").unwrap().host, "db");
         assert_eq!(loaded.get("db (3)").unwrap().identity, None);
-        write_profiles(&scratch.0, &loaded).unwrap();
+        apply_change(&scratch.0, &loaded, &loaded).unwrap();
         assert!(!fs::read_to_string(file).unwrap().contains("label ="));
         assert_eq!(read_profiles(&scratch.0).unwrap(), loaded);
     }
@@ -549,8 +653,9 @@ identity = ""
         for bad in ["Lab", "", "Lab/node", "Lab\\node"] {
             assert!(hosts.add_group(bad).is_err());
         }
-        write_profiles(&scratch.0, &hosts).unwrap();
-        let mut hosts = read_profiles(&scratch.0).unwrap();
+        apply_change(&scratch.0, &Profiles::default(), &hosts).unwrap();
+        let baseline = read_profiles(&scratch.0).unwrap();
+        let mut hosts = baseline.clone();
         assert_eq!(hosts.groups, ["Lab", "Empty"]);
         let profile = Profile {
             group: Some("Lab".into()),
@@ -565,7 +670,7 @@ identity = ""
         hosts.remove_group("Servers").unwrap();
         assert_eq!(hosts.get("Тест").unwrap().group, None);
         assert_eq!(hosts.groups, ["Empty"]);
-        write_profiles(&scratch.0, &hosts).unwrap();
+        apply_change(&scratch.0, &baseline, &hosts).unwrap();
         assert_eq!(read_profiles(&scratch.0).unwrap(), hosts);
     }
 
@@ -646,10 +751,139 @@ identity = ""
             .unwrap();
         assert!(hosts.toggle_star("pwd"));
         assert!(hosts.mark_connected("pwd"));
-        write_profiles(&scratch.0, &hosts).unwrap();
+        apply_change(&scratch.0, &Profiles::default(), &hosts).unwrap();
         let text = fs::read_to_string(scratch.0.join("profiles.toml")).unwrap();
         assert!(text.contains("auth = \"password\""));
         assert!(!text.contains("password ="));
         assert_eq!(read_profiles(&scratch.0).unwrap(), hosts);
+    }
+
+    #[test]
+    fn stale_auth_and_other_edits_preserve_unrelated_writers() {
+        let scratch = Temp::new();
+        let base = book();
+        let mut other = base.clone();
+        other.add_group("Team").unwrap();
+        other
+            .upsert(
+                None,
+                Profile {
+                    alias: "new".into(),
+                    group: Some("Team".into()),
+                    ..sample()
+                },
+            )
+            .unwrap();
+        apply_change(&scratch.0, &Profiles::default(), &other).unwrap();
+
+        let mut local = base.clone();
+        assert!(local.mark_connected("Тест"));
+        apply_change(&scratch.0, &base, &local).unwrap();
+        let saved = read_profiles(&scratch.0).unwrap();
+        assert_eq!(saved.get("new"), other.get("new"));
+        assert_eq!(saved.get("Тест"), local.get("Тест"));
+
+        let mut next = local.clone();
+        next.add_group("Lab").unwrap();
+        apply_change(&scratch.0, &local, &next).unwrap();
+        let saved = read_profiles(&scratch.0).unwrap();
+        assert_eq!(saved.groups, ["Team", "Lab"]);
+        assert_eq!(saved.get("new"), other.get("new"));
+    }
+
+    #[test]
+    fn stale_edits_and_auth_never_overwrite_another_target_or_resurrect_a_deletion() {
+        let scratch = Temp::new();
+        let path = scratch.0.join("profiles.toml");
+        let base = book();
+        let mut other = base.clone();
+        other.profiles[0].host = "another-host".into();
+        apply_change(&scratch.0, &Profiles::default(), &other).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut edited = base.clone();
+        edited.profiles[0].user = Some("new-user".into());
+        let mut auth = base.clone();
+        assert!(auth.mark_connected("Тест"));
+        for change in [&edited, &auth, &Profiles::default()] {
+            let error = apply_change(&scratch.0, &base, change).unwrap_err();
+            assert!(error.contains("restart"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(apply_change(&scratch.0, &base, &auth).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn overlapping_timestamps_keep_the_most_recent_and_preserve_favorites() {
+        let scratch = Temp::new();
+        let base = book();
+        let mut other = base.clone();
+        other.profiles[0].last_connected = Some(42);
+        other.toggle_star("Тест");
+        apply_change(&scratch.0, &Profiles::default(), &other).unwrap();
+        for (incoming, expected) in [(12, 42), (72, 72)] {
+            let mut auth = base.clone();
+            auth.profiles[0].last_connected = Some(incoming);
+            apply_change(&scratch.0, &base, &auth).unwrap();
+            let saved = read_profiles(&scratch.0).unwrap();
+            assert!(saved.profiles[0].starred);
+            assert_eq!(saved.profiles[0].last_connected, Some(expected));
+        }
+    }
+
+    #[test]
+    fn group_delete_cannot_orphan_a_host_added_by_another_window() {
+        let scratch = Temp::new();
+        let mut base = Profiles::default();
+        base.add_group("Team").unwrap();
+        let mut other = base.clone();
+        other
+            .upsert(
+                None,
+                Profile {
+                    group: Some("Team".into()),
+                    ..sample()
+                },
+            )
+            .unwrap();
+        apply_change(&scratch.0, &Profiles::default(), &other).unwrap();
+        assert!(apply_change(&scratch.0, &base, &Profiles::default()).is_err());
+        assert_eq!(read_profiles(&scratch.0).unwrap(), other);
+    }
+
+    #[test]
+    fn profile_lock_excludes_another_process_and_is_released() {
+        use rustix::fs::{FlockOperation, flock};
+        const CHILD: &str = "MARS_TEST_LOCKED_PROFILES";
+        if let Some(dir) = env::var_os(CHILD) {
+            let path = PathBuf::from(dir);
+            assert!(path.starts_with(env::temp_dir()));
+            let error = apply_change(&path, &Profiles::default(), &book()).unwrap_err();
+            assert!(error.contains("busy"), "{error}");
+            return;
+        }
+
+        let scratch = Temp::new();
+        let guard = File::open(&scratch.0).unwrap();
+        flock(&guard, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "profiles::tests::profile_lock_excludes_another_process_and_is_released",
+            ])
+            .env(CHILD, &scratch.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(!scratch.0.join("profiles.toml").exists());
+        drop(guard);
+        apply_change(&scratch.0, &Profiles::default(), &book()).unwrap();
+        assert_eq!(read_profiles(&scratch.0).unwrap(), book());
     }
 }

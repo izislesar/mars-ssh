@@ -22,6 +22,15 @@ const ONLINE: Color32 = Color32::from_rgb(0x98, 0xBE, 0x88);
 
 fn main() -> eframe::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "Mars SSH {version}\n\nUsage: mars-ssh [OPTIONS]\n\n\
+             Options:\n  -h, --help    Print help\n  -V, --version Print version\n  \
+             --demo        Open a local Bash demo\n  --demo-hosts  Open sample hosts (no SSH)\n",
+            version = env!("CARGO_PKG_VERSION"),
+        );
+        return Ok(());
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("Mars SSH {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -60,6 +69,7 @@ fn main() -> eframe::Result<()> {
 mod shell;
 use shell::{Action, Mars, Screen};
 mod hosts_view;
+mod motion;
 
 #[derive(Clone, Copy)]
 struct PaneView {
@@ -609,25 +619,37 @@ impl Pane {
                         .as_ref()
                         .is_some_and(|t| t.auth == AuthMethod::Password))
                 && !self.drafting
-                && response.has_focus()
-                && ctx.input(|i| i.focused)
+                && ctx.memory(|m| m.has_focus(response.id))
                 && self.session.is_some()
             {
-                #[cfg(target_os = "linux")]
-                egui_winit::mark_terminal_input(&ctx, response.id);
-                self.terminal.focus_input(ui, content);
-                ctx.memory_mut(|m| {
-                    m.set_focus_lock_filter(
-                        response.id,
-                        egui::EventFilter {
-                            tab: true,
-                            horizontal_arrows: true,
-                            vertical_arrows: true,
-                            escape: true,
-                        },
-                    )
-                });
-                let mut events = ctx.input(|i| i.events.clone()).into_iter().peekable();
+                let events = if ctx.input(|i| i.focused) {
+                    #[cfg(target_os = "linux")]
+                    egui_winit::mark_terminal_input(&ctx, response.id);
+                    self.terminal.focus_input(ui, content);
+                    ctx.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            response.id,
+                            egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            },
+                        )
+                    });
+                    ctx.input(|i| i.events.clone())
+                } else {
+                    // The widget still owns keyboard focus, but the window lost it.
+                    // Forward only FocusOut, never pending keys, IME or clipboard.
+                    ctx.input(|i| {
+                        i.events
+                            .iter()
+                            .filter(|e| matches!(e, egui::Event::WindowFocused(false)))
+                            .cloned()
+                            .collect()
+                    })
+                };
+                let mut events = events.into_iter().peekable();
                 while let Some(evt) = events.next() {
                     if let egui::Event::Key {
                         key,
