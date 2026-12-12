@@ -1,5 +1,5 @@
 use super::*;
-use crate::hosts_view::{HostAction, HostDrag, HostDragOrigin, HostRow, HostsView};
+use crate::hosts_view::{HostAction, HostRow, HostsView};
 use mars_ssh::{
     commands::{Command, Commands},
     keys,
@@ -9,7 +9,6 @@ use mars_ssh::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::Arc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +53,7 @@ pub(super) struct Mars {
     current_tab: u64,
     hosts: HostsView,
     commands: Commands,
+    picker: Option<picker::SplitPicker>,
     editor: Option<Editor>,
     closing_editor: Option<Editor>,
     editor_epoch: u64,
@@ -86,6 +86,7 @@ impl Mars {
             current_tab: 1,
             hosts: HostsView::default(),
             commands: Commands::default(),
+            picker: None,
             editor: None,
             closing_editor: None,
             editor_epoch: 0,
@@ -420,20 +421,12 @@ impl Mars {
                 }
             }
             Action::Split(id, axis) => {
-                if let Some(a) = self.hosts.selected().map(str::to_string) {
-                    let edge = match axis {
-                        Axis::Horizontal => DockEdge::Right,
-                        Axis::Vertical => DockEdge::Bottom,
-                    };
-                    self.open_host(&a, Some((id, edge)), ctx);
-                } else {
-                    let new = self.id();
-                    if self.layout.split(id, new, axis) {
-                        self.panes.insert(new, Pane::new());
-                        self.active = new;
-                        self.pane_revision = self.pane_revision.wrapping_add(1);
-                        self.screen = Screen::Terminal;
-                    }
+                let new = self.id();
+                if self.layout.split(id, new, axis) {
+                    self.panes.insert(new, Pane::new());
+                    self.active = new;
+                    self.pane_revision = self.pane_revision.wrapping_add(1);
+                    self.change_screen(Screen::Terminal, ctx);
                 }
             }
             Action::Close(id) => {
@@ -558,16 +551,6 @@ impl Mars {
             HostAction::Settings => self.change_screen(Screen::Settings, ctx),
             HostAction::Connect(a) => self.open_host(&a, None, ctx),
             HostAction::Resume(a) => self.resume_session(&a, ctx),
-            HostAction::SplitRight(a) => {
-                if self.has_terminals() {
-                    self.open_host(&a, Some((self.active, DockEdge::Right)), ctx);
-                }
-            }
-            HostAction::SplitBelow(a) => {
-                if self.has_terminals() {
-                    self.open_host(&a, Some((self.active, DockEdge::Bottom)), ctx);
-                }
-            }
             HostAction::NewHost => self.edit_host(None, Form::default()),
             HostAction::Edit(a) => {
                 if let Some(p) = self.profiles.get(&a) {
@@ -614,16 +597,8 @@ impl Mars {
                     self.host_action(HostAction::Edit(a), ctx)
                 }
             }
-            Command::SplitRight => {
-                if let Some(a) = self.hosts.selected().map(str::to_string) {
-                    self.host_action(HostAction::SplitRight(a), ctx)
-                }
-            }
-            Command::SplitBelow => {
-                if let Some(a) = self.hosts.selected().map(str::to_string) {
-                    self.host_action(HostAction::SplitBelow(a), ctx)
-                }
-            }
+            Command::SplitRight => self.begin_picker(Some(Axis::Horizontal), ctx),
+            Command::SplitBelow => self.begin_picker(Some(Axis::Vertical), ctx),
             Command::Draft => {
                 if self.has_terminals() {
                     self.change_screen(Screen::Terminal, ctx);
@@ -634,7 +609,67 @@ impl Mars {
             }
         }
     }
+    fn can_split(&self) -> bool {
+        self.screen == Screen::Terminal
+            && self
+                .panes
+                .get(&self.active)
+                .is_some_and(|p| p.target.is_some() || p.demonstrated || p.session.is_some())
+    }
+    fn begin_picker(&mut self, axis: Option<Axis>, ctx: &Context) {
+        if self.screen != Screen::Terminal
+            || self.editor.is_some()
+            || self.can_split() != axis.is_some()
+        {
+            return;
+        }
+        self.commands.cancel();
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id)
+            }
+        });
+        self.picker = Some(picker::SplitPicker::new(self.active, axis));
+    }
+    fn draw_picker(&mut self, ctx: &Context) {
+        let Some(mut picker) = self.picker.take() else {
+            return;
+        };
+        let id = picker.target;
+        if self.screen != Screen::Terminal
+            || self.active != id
+            || !self.current_ids().contains(&id)
+            || self.can_split() != picker.axis.is_some()
+        {
+            return;
+        }
+        let pane = &self.panes[&id];
+        let choice = picker.draw(ctx, &self.rows, &pane.title, pane.profile_alias.as_deref());
+        match choice {
+            None => self.picker = Some(picker),
+            Some(picker::Pick::Cancel) => self.change_screen(Screen::Terminal, ctx),
+            Some(picker::Pick::Blank) => {
+                if let Some(axis) = picker.axis {
+                    self.perform(Action::Split(id, axis), ctx);
+                }
+            }
+            Some(picker::Pick::Host(alias)) => match picker.axis {
+                Some(axis) => {
+                    let edge = match axis {
+                        Axis::Horizontal => DockEdge::Right,
+                        Axis::Vertical => DockEdge::Bottom,
+                    };
+                    self.open_host(&alias, Some((id, edge)), ctx);
+                }
+                None => self.open_in_empty(&alias, id, ctx),
+            },
+        }
+    }
     fn take_commands(&mut self, ctx: &Context) -> Option<(Command, String)> {
+        if self.picker.is_some() {
+            return None;
+        }
+
         let focused = ctx.memory(|m| m.focused());
         let terminal_lock = self.screen == Screen::Terminal
             && self.panes.get(&self.active).is_some_and(|p| {
@@ -652,6 +687,52 @@ impl Mars {
                 .input_with_editor_text(&mut input.events, allowed, Some(&mut initial))
         })
         .map(|cmd| (cmd, initial))
+    }
+    fn settings_panel(&mut self, ui: &mut Ui) {
+        let keys = self.screen == Screen::Keys;
+        let width = (ui.available_width() - 50.).clamp(170., 720.);
+        egui::ScrollArea::vertical().id_salt(("preferences",self.screen as u8)).show(ui,|ui|{
+            egui::Frame::new().inner_margin(24).show(ui,|ui|{
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y=11.;
+                let title=if keys {"Key manager"}else{"Settings"};
+                ui.label(RichText::new(title).font(typography::title(ui.ctx(),28.)).color(INK));
+                let section=|ui:&mut Ui,name:&str|{
+                    ui.add_space(6.);
+                    ui.separator();
+                    ui.label(RichText::new(name).color(MINT).monospace().size(12.));
+                };
+                if keys {
+                    section(ui,"LOCAL IDENTITIES");
+                    ui.label("Paths from ~/.ssh. Keys stay on this computer.");
+                    if ui.button("Refresh").clicked() {
+                        self.key_paths=if self.demo_data{vec![]}else{keys::discover()};
+                    }
+                    if self.key_paths.is_empty(){ui.label(RichText::new("No identities found").color(SOFT));}
+                    for path in &self.key_paths {
+                        ui.label(RichText::new(path.to_string_lossy()).monospace());
+                    }
+                } else {
+                    section(ui,"APPEARANCE");
+                    ui.checkbox(&mut self.reduce_motion, "Reduce motion").on_hover_text("Disable animated transitions for this session");
+                    if let Some(faces)=typography::faces(ui.ctx()){
+                        ui.label(format!("Interface   /   {}",faces.ui));
+                        ui.monospace(format!("Terminal    /   {}",faces.mono));
+                    }
+                    ui.label(RichText::new("Override font paths with MARS_SSH_UI_FONT and MARS_SSH_MONO_FONT.").color(SOFT));
+                    section(ui,"SCROLLBACK");
+                    ui.label("Scroll or drag a selection to either edge. Each pane holds up to 10,000 lines.");
+                    ui.monospace("Shift + PgUp / PgDn    Move one page");
+                    ui.monospace("Shift + Home / End     First line / live");
+                    ui.monospace("Esc                    Resume live output");
+                    section(ui,"KEYBOARD");
+                    ui.label("Space opens commands outside terminal and text inputs.");
+                    ui.label("Ctrl+Shift+C / V copy and paste.");
+                    section(ui,"RUNTIME");
+                    ui.label("OpenSSH sessions use the Alacritty terminal engine. Saved passwords use the system keyring.");
+                }
+            });
+        });
     }
     fn draw_editor(&mut self, ctx: &Context) {
         let open = self.editor.is_some();
@@ -727,10 +808,11 @@ impl Mars {
                 ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, HAZE);
                 ui.set_min_size(sheet.size());
                 ui.set_clip_rect(viewport.intersect(sheet));
-                ui.painter().rect_filled(sheet, 6., PANEL);
+                ui.painter().rect_filled(sheet,0.,PANEL);
+                ui.painter().hline(sheet.x_range(),sheet.top()+1.,(2.,MINT));
                 ui.painter().rect_stroke(
                     sheet,
-                    6.,
+                    0.,
                     egui::Stroke::new(1.0_f32, HAZE),
                     egui::StrokeKind::Inside,
                 );
@@ -738,7 +820,7 @@ impl Mars {
                 let header = Rect::from_min_size(inner.min, vec2(inner.width(), 32.));
                 ui.scope_builder(UiBuilder::new().id_salt("header").max_rect(header), |ui| {
                     ui.horizontal_centered(|ui| {
-                        ui.heading(RichText::new(heading).size(21.));
+                        ui.heading(RichText::new(heading).font(typography::title(ui.ctx(),23.)));
                         ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
                             let close = ui
                                 .add_sized([34., 29.], egui::Button::new("×"))
@@ -1104,38 +1186,6 @@ fn reveal_field(ui: &Ui, label: &egui::Response, field: &egui::Response) {
     }
 }
 
-pub(super) fn load_fonts(ctx: &Context) {
-    let mut defs = egui::FontDefinitions::default();
-    for (var, name, family) in [
-        (
-            "MARS_SSH_UI_FONT",
-            "Mars UI",
-            egui::FontFamily::Proportional,
-        ),
-        (
-            "MARS_SSH_MONO_FONT",
-            "Mars Mono",
-            egui::FontFamily::Monospace,
-        ),
-    ] {
-        if let Some(path) = std::env::var_os(var)
-            && let Ok(meta) = std::fs::metadata(&path)
-            && meta.is_file()
-            && meta.len() <= 16 * 1024 * 1024
-            && let Ok(data) = std::fs::read(path)
-            && (data.starts_with(&[0, 1, 0, 0]) || data.starts_with(b"OTTO"))
-        {
-            defs.font_data
-                .insert(name.into(), Arc::new(egui::FontData::from_owned(data)));
-            defs.families
-                .entry(family)
-                .or_default()
-                .insert(0, name.into());
-        }
-    }
-    ctx.set_fonts(defs);
-}
-
 impl eframe::App for Mars {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -1216,6 +1266,7 @@ impl eframe::App for Mars {
                 .get(&self.active)
                 .is_some_and(|p| p.authentication.is_some());
         if auth_modal {
+            self.picker = None;
             self.commands.cancel();
         }
         let editor_at_frame_start = self.editor.is_some();
@@ -1234,7 +1285,8 @@ impl eframe::App for Mars {
             }
         }
         let editing = editor_at_frame_start || self.editor.is_some();
-        let chrome_blocked = auth_modal || editing || self.commands.active();
+        let chrome_blocked =
+            auth_modal || editing || self.commands.active() || self.picker.is_some();
         // Block interaction immediately. The overlays own the animated dimming;
         // egui's default disabled opacity would otherwise jump on the first frame.
         let block_chrome = |ui: &mut Ui| {
@@ -1266,8 +1318,8 @@ impl eframe::App for Mars {
             .exact_height(50.)
             .frame(
                 egui::Frame::new()
-                    .fill(TERM)
-                    .stroke(egui::Stroke::new(1.0_f32, HAZE))
+                    .fill(layout::WELL)
+                    .stroke(egui::Stroke::new(1.0_f32, layout::PANEL))
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
@@ -1277,6 +1329,7 @@ impl eframe::App for Mars {
                 let bar_bottom = ui.max_rect().bottom() - 2.;
                 ui.horizontal_centered(|ui| {
                     if narrow
+                        && self.screen != Screen::Terminal
                         && ui
                             .button("Hosts tree")
                             .on_hover_text("Toggle host tree")
@@ -1284,13 +1337,30 @@ impl eframe::App for Mars {
                     {
                         self.sidebar = !self.sidebar;
                     }
-                    ui.label(RichText::new("Mars-SSH").monospace().size(17.).color(INK));
-                    ui.add_space(11.);
-                    ui.separator();
+                    if !narrow || self.screen != Screen::Terminal {
+                        let (mark, _) = ui.allocate_exact_size(vec2(21., 20.), Sense::hover());
+                        for n in 0..3 {
+                            let a = mark.left_bottom() + vec2(1. + n as f32 * 6., -3.);
+                            ui.painter().line_segment(
+                                [a, a + vec2(5., -14.)],
+                                (2.5, MINT.gamma_multiply(1. - 0.23 * n as f32)),
+                            );
+                        }
+                        ui.label(RichText::new("mars / ssh").monospace().size(15.).color(INK));
+                        ui.add_space(11.);
+                        ui.separator();
+                    }
                     if tab_button(ui, "Hosts", self.screen == Screen::Hosts, None, bar_bottom) {
                         screen = Some(Screen::Hosts);
                     }
-                    let width = (ui.available_width() - 98.).max(60.);
+                    let tools = if self.can_split() {
+                        242.
+                    } else if self.screen == Screen::Terminal {
+                        132.
+                    } else {
+                        0.
+                    };
+                    let width = (ui.available_width() - tools).max(60.);
                     egui::ScrollArea::horizontal()
                         .id_salt("tab-scroll")
                         .max_width(width)
@@ -1338,14 +1408,19 @@ impl eframe::App for Mars {
                                 }
                             });
                         });
-                    ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
-                        if split_control(ui, Axis::Vertical, self.has_terminals()).clicked() {
-                            actions.push(Action::Split(self.active, Axis::Vertical));
-                        }
-                        if split_control(ui, Axis::Horizontal, self.has_terminals()).clicked() {
-                            actions.push(Action::Split(self.active, Axis::Horizontal));
-                        }
-                    });
+                    if self.screen == Screen::Terminal {
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            if self.can_split() {
+                                for axis in [Axis::Vertical, Axis::Horizontal] {
+                                    if split_control(ui, axis).clicked() {
+                                        self.begin_picker(Some(axis), ctx);
+                                    }
+                                }
+                            } else if ui.button("Choose host").clicked() {
+                                self.begin_picker(None, ctx);
+                            }
+                        });
+                    }
                 });
             });
         // egui turns Enter on a focused tab-strip button into a click without
@@ -1380,6 +1455,12 @@ impl eframe::App for Mars {
                 ui.horizontal_centered(|ui| {
                     let count = self.panes.values().filter(|p| p.ready).count();
                     let noun = if count == 1 { "session" } else { "sessions" };
+                    let (light, _) = ui.allocate_exact_size(vec2(9., 10.), Sense::hover());
+                    ui.painter().circle_filled(
+                        light.center(),
+                        3.5,
+                        if count > 0 { MINT } else { SOFT },
+                    );
                     ui.label(
                         RichText::new(format!("{count} active {noun}"))
                             .monospace()
@@ -1395,9 +1476,37 @@ impl eframe::App for Mars {
                         }
                     } else if self.vault.writing() {
                         ui.label("Updating keyring…");
+                    } else if self.screen == Screen::Terminal {
+                        let n = self.current_ids().len();
+                        if n > 1 {
+                            ui.separator();
+                            ui.label(RichText::new(format!("{n} panes")).color(SOFT));
+                        }
+                        if !narrow {
+                            let pane = &self.panes[&self.active];
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("Focus  {:02}", self.active))
+                                    .monospace()
+                                    .color(MINT),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} × {}", pane.cols, pane.rows))
+                                    .monospace()
+                                    .color(SOFT),
+                            );
+                        }
+                    } else if self.screen == Screen::Hosts && !narrow {
+                        ui.separator();
+                        ui.label(RichText::new("Enter  Connect     Ctrl+F  Find").color(SOFT));
                     }
                     ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
-                        if shortcut_button(ui, "Space", "Commands", true).clicked() {
+                        let commands = if self.screen == Screen::Terminal {
+                            ui.add(egui::Button::new("Commands").frame(false))
+                        } else {
+                            shortcut_button(ui, "Space", "Commands", true)
+                        };
+                        if commands.clicked() {
                             self.commands.arm();
                         }
                     });
@@ -1405,14 +1514,8 @@ impl eframe::App for Mars {
             });
         self.sync_connected_rows();
         self.hosts.set_groups(&self.profiles.groups);
-        let split = self
-            .panes
-            .get(&self.active)
-            .filter(|p| p.session.is_some() || p.target.is_some())
-            .map(|p| p.title.clone());
-        self.hosts.set_split_target(split);
         let mut host_action = None;
-        if !narrow || self.sidebar {
+        if self.screen != Screen::Terminal && (!narrow || self.sidebar) {
             egui::SidePanel::left("mars-host-tree")
                 .exact_width(if narrow { 220. } else { 264. })
                 .frame(
@@ -1427,106 +1530,101 @@ impl eframe::App for Mars {
                     host_action = self.hosts.sidebar(ui, &self.rows);
                 });
         }
-        let mut host_drop = None;
-        let mut fill_empty = None;
         let mut swap = None;
         let pane_count = self.current_ids().len();
-        let modal = chrome_blocked || self.editor.is_some() || self.commands.active();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(TERM)).show(ctx,|ui|{
-            let work=ui.available_rect_before_wrap();
-            let key=(self.screen,if self.screen==Screen::Terminal {self.current_tab}else{0});
-            let (prior,view_alpha)=motion::crossfade(ctx,"workspace-view",key);
-            let (_,split_alpha)=motion::crossfade(ctx,"split-revision",self.pane_revision);
-            match self.screen{
-                Screen::Hosts=>{
-                    if modal {block_chrome(ui);}
-                    if let Some(a)=self.hosts.table(ui,&self.rows){host_action=Some(a);}
-                    if !modal && !self.has_terminals() && let Some(payload)=egui::DragAndDrop::payload::<HostDrag>(ctx)
-                        && payload.1==HostDragOrigin::Tree
-                        && ctx.input(|i|i.pointer.latest_pos()).is_some_and(|p|work.contains(p))
-                    {
-                        drop_hint(ui,work.shrink(5.),"Open session");
-                        if ctx.input(|i|i.pointer.any_released()) {
-                            egui::DragAndDrop::clear_payload(ctx);host_drop=Some((payload.0.clone(),None));
+        let modal = chrome_blocked
+            || self.editor.is_some()
+            || self.commands.active()
+            || self.picker.is_some();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(layout::WELL))
+            .show(ctx, |ui| {
+                let work = ui.available_rect_before_wrap();
+                let key = (
+                    self.screen,
+                    if self.screen == Screen::Terminal {
+                        self.current_tab
+                    } else {
+                        0
+                    },
+                );
+                let (prior, view_alpha) = motion::crossfade(ctx, "workspace-view", key);
+                let (_, split_alpha) = motion::crossfade(ctx, "split-revision", self.pane_revision);
+                match self.screen {
+                    Screen::Hosts => {
+                        if modal {
+                            block_chrome(ui);
+                        }
+                        if let Some(a) = self.hosts.table(ui, &self.rows) {
+                            host_action = Some(a);
                         }
                     }
-                }
-                Screen::Terminal=>{
-                    if modal {block_chrome(ui);}
-                    let mut rects=vec![];
-                    let active=self.active;
-                    let panes=&mut self.panes;
-                    self.layout.draw(ui,work.shrink(3.),|ui,rect,id|{
-                        rects.push((id,rect));
-                        if let Some(pane)=panes.get_mut(&id){pane.ui(ui,rect,PaneView{id,active:id==active&&!modal,multiple:pane_count>1,now},&mut actions);}
-                    });
-                    if split_alpha < 1.0 {
-                        for (_,rect) in &rects {
-                            ui.painter().rect_stroke(rect.shrink(1.),6.,egui::Stroke::new(1.0_f32,MINT.gamma_multiply((1.-split_alpha)*0.58)),egui::StrokeKind::Inside);
+                    Screen::Terminal => {
+                        if modal {
+                            block_chrome(ui);
                         }
-                    }
-                    if !modal && let Some(point)=ctx.input(|i|i.pointer.latest_pos())
-                        && let Some((id,rect))=layout::pane_at(&rects,point)
-                    {
-                        if let Some(payload)=egui::DragAndDrop::payload::<HostDrag>(ctx) {
-                            let occupied=self.panes.get(&id).is_some_and(|p|p.session.is_some()||p.target.is_some()||p.demonstrated);
-                            let edge=DockEdge::at(rect,point);
-                            if !occupied||edge.is_some() {
-                                if let Some(edge)=edge.filter(|_|occupied) {
-                                    let label=match edge {
-                                        DockEdge::Left=>"Split left",
-                                        DockEdge::Right=>"Split right",
-                                        DockEdge::Top=>"Split above",
-                                        DockEdge::Bottom=>"Split below",
-                                    };
-                                    drop_hint(ui,edge.preview_at_scale(rect,ui.pixels_per_point()),label);
-                                } else {
-                                    drop_hint(ui,rect,"Open session");
-                                }
-                                if ctx.input(|i|i.pointer.any_released()){
-                                    egui::DragAndDrop::clear_payload(ctx);
-                                    if occupied {host_drop=Some((payload.0.clone(),edge.map(|e|(id,e))));}
-                                    else {fill_empty=Some((payload.0.clone(),id));}
-                                }
+                        let mut rects = vec![];
+                        let active = self.active;
+                        let panes = &mut self.panes;
+                        self.layout.draw(ui, work.shrink(7.), |ui, rect, id| {
+                            rects.push((id, rect));
+                            if let Some(pane) = panes.get_mut(&id) {
+                                pane.ui(
+                                    ui,
+                                    rect,
+                                    PaneView {
+                                        id,
+                                        active: id == active && !modal,
+                                        multiple: pane_count > 1,
+                                        now,
+                                    },
+                                    &mut actions,
+                                );
                             }
-                        } else if let Some(payload)=egui::DragAndDrop::payload::<PaneDrag>(ctx) && payload.0!=id {
-                            drop_hint(ui,rect,"Swap panes");
-                            if ctx.input(|i|i.pointer.any_released()) {egui::DragAndDrop::clear_payload(ctx);swap=Some((payload.0,id));}
+                        });
+                        if split_alpha < 1.0 {
+                            for (_, rect) in &rects {
+                                ui.painter().rect_stroke(
+                                    rect.shrink(1.),
+                                    6.,
+                                    egui::Stroke::new(
+                                        1.0_f32,
+                                        MINT.gamma_multiply((1. - split_alpha) * 0.58),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                        if !modal
+                            && let Some(point) = ctx.input(|i| i.pointer.latest_pos())
+                            && let Some((id, rect)) = layout::pane_at(&rects, point)
+                            && let Some(payload) = egui::DragAndDrop::payload::<PaneDrag>(ctx)
+                            && payload.0 != id
+                        {
+                            drop_hint(ui, rect, "Swap panes");
+                            if ctx.input(|i| i.pointer.any_released()) {
+                                egui::DragAndDrop::clear_payload(ctx);
+                                swap = Some((payload.0, id));
+                            }
                         }
                     }
-                }
-                Screen::Keys|Screen::Settings=>{
-                    ui.add_space(17.);
-                    ui.indent("settings-inset",|ui|{
-                        if self.screen==Screen::Keys{
-                            ui.heading("Key manager");
-                            ui.label("Local key paths from ~/.ssh. No key material is stored here.");
-                            if ui.button("Refresh").clicked(){self.key_paths=if self.demo_data { vec![] } else { keys::discover() };}
-                            for p in &self.key_paths {ui.label(RichText::new(p.to_string_lossy()).monospace());}
-                        } else {
-                            ui.heading("Settings");
-                            ui.label("Terminal sessions use OpenSSH and Alacritty’s terminal engine.");
-                            ui.label("Space opens commands outside terminal and text inputs.");
-                            ui.label("Ctrl+Shift+C / V copy and paste. Password profiles use the system keyring.");
-                            ui.label("Optional licensed fonts can be selected with MARS_SSH_UI_FONT and MARS_SSH_MONO_FONT.");
-                            ui.add_space(12.);
-                            ui.checkbox(&mut self.reduce_motion, "Reduce motion").on_hover_text("Disable animated transitions for this session");
+                    Screen::Keys | Screen::Settings => {
+                        if modal {
+                            block_chrome(ui);
                         }
-                    });
+                        self.settings_panel(ui);
+                    }
                 }
-            }
-            if prior.is_some() && view_alpha<1. {
-                ui.painter().rect_filled(work,0.,TERM.gamma_multiply((1.-view_alpha)*0.27));
-            }
-        });
+                if prior.is_some() && view_alpha < 1. {
+                    ui.painter().rect_filled(
+                        work,
+                        0.,
+                        TERM.gamma_multiply((1. - view_alpha) * 0.27),
+                    );
+                }
+            });
         if let Some(a) = host_action {
             self.host_action(a, ctx);
-        }
-        if let Some((alias, dock)) = host_drop {
-            self.open_host(&alias, dock, ctx);
-        }
-        if let Some((alias, id)) = fill_empty {
-            self.open_in_empty(&alias, id, ctx);
         }
         if let Some((a, b)) = swap
             && self.layout.swap(a, b)
@@ -1546,6 +1644,7 @@ impl eframe::App for Mars {
             );
         }
         self.draw_editor(ctx);
+        self.draw_picker(ctx);
         if auth_modal && let Some(pane) = self.panes.get_mut(&self.active) {
             pane.authentication_dialog(ctx, self.active);
         }
@@ -1553,7 +1652,7 @@ impl eframe::App for Mars {
             let mut picked = None;
             let frame = egui::Frame::window(&ctx.style())
                 .inner_margin(16)
-                .corner_radius(6)
+                .corner_radius(2)
                 .multiply_with_opacity(command_alpha);
             egui::Window::new("Commands")
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
@@ -1567,13 +1666,20 @@ impl eframe::App for Mars {
                     ui.set_width(276.);
                     ui.spacing_mut().item_spacing.y = 4.;
                     ui.horizontal(|ui| {
-                        ui.heading(RichText::new("Commands").size(21.));
+                        ui.heading(
+                            RichText::new("Commands").font(typography::title(ui.ctx(), 21.)),
+                        );
                         ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new("Esc to close").color(SOFT));
                         });
                     });
                     ui.add_space(4.);
                     for (key, cmd) in Command::ALL {
+                        if matches!(cmd, Command::SplitRight | Command::SplitBelow)
+                            && !self.can_split()
+                        {
+                            continue;
+                        }
                         let title = match cmd {
                             Command::AddHost => "Add host",
                             Command::FindHost => "Find host",
@@ -1613,13 +1719,13 @@ fn shortcut_button(ui: &mut Ui, key: &str, action: &str, status: bool) -> egui::
         ("command-row", response.id),
         response.hovered() || focused,
     );
-    p.rect_filled(row, 6, layout::SELECTED.gamma_multiply(hover));
+    p.rect_filled(row, 1, layout::SELECTED.gamma_multiply(hover));
     if focused {
-        p.rect_stroke(row, 6, (2., MINT), egui::StrokeKind::Inside);
+        p.rect_stroke(row, 1, (2., MINT), egui::StrokeKind::Inside);
     }
     let size = vec2(if status { 54. } else { 28. }, 24.);
     let cap = Rect::from_center_size(row.left_center() + vec2(8. + size.x / 2., 0.), size);
-    p.rect(cap, 4, layout::HOVER, (1., HAZE), egui::StrokeKind::Inside);
+    p.rect_filled(cap, 1, layout::HOVER);
     p.text(
         cap.center(),
         egui::Align2::CENTER_CENTER,
@@ -1663,7 +1769,7 @@ fn tab_button(
         }
         let width = ui
             .fonts_mut(|f| {
-                f.layout_no_wrap(name.into(), FontId::monospace(16.), INK)
+                f.layout_no_wrap(name.into(), FontId::monospace(14.), INK)
                     .size()
                     .x
                     + 14.
@@ -1671,9 +1777,13 @@ fn tab_button(
             .clamp(35., 160.);
         ui.add_sized(
             [width, 28.],
-            egui::Button::new(RichText::new(name).monospace().size(16.))
-                .frame(false)
-                .truncate(),
+            egui::Button::new(RichText::new(name).monospace().size(14.).color(if active {
+                MINT
+            } else {
+                SOFT
+            }))
+            .frame(false)
+            .truncate(),
         )
         .on_hover_text(name)
     });
@@ -1682,38 +1792,57 @@ fn tab_button(
     if level > 0. {
         ui.painter().line_segment(
             [pos2(r.left(), bar_bottom), pos2(r.right(), bar_bottom)],
-            egui::Stroke::new(3.0_f32, MINT.gamma_multiply(level)),
+            egui::Stroke::new(2.0_f32, MINT.gamma_multiply(level)),
         );
     }
     area.inner.clicked()
 }
 
-fn split_control(ui: &mut Ui, axis: Axis, enabled: bool) -> egui::Response {
+fn split_control(ui: &mut Ui, axis: Axis) -> egui::Response {
     let title = match axis {
         Axis::Horizontal => "Split right",
         Axis::Vertical => "Split below",
     };
-    let response = ui
-        .add_enabled(enabled, egui::Button::new("").min_size(vec2(34., 31.)))
-        .on_hover_text(title)
-        .on_disabled_hover_text("Open a session first");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, title));
-    let rect = Rect::from_center_size(response.rect.center(), vec2(19., 16.));
-    let stroke = egui::Stroke::new(
-        1.45_f32,
-        if enabled {
-            INK
-        } else {
-            SOFT.gamma_multiply(0.7)
-        },
+    let (row, response) = ui.allocate_exact_size(vec2(110., 33.), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), title)
+    });
+    let p = ui.painter();
+    let hover = motion::highlight(
+        ui.ctx(),
+        ("split-control", response.id),
+        response.hovered() || response.has_focus(),
     );
-    ui.painter()
-        .rect_stroke(rect, 1., stroke, egui::StrokeKind::Inside);
+    p.rect_filled(row, 1, layout::SURFACE);
+    p.rect_filled(row, 1, layout::SELECTED.gamma_multiply(hover));
+    p.rect_stroke(
+        row,
+        1,
+        (
+            1.,
+            if response.has_focus() {
+                MINT
+            } else {
+                layout::PANEL
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let rect = Rect::from_center_size(row.left_center() + vec2(18., 0.), vec2(17., 15.));
+    let stroke = egui::Stroke::new(1.3_f32, MINT);
+    p.rect_stroke(rect, 2, stroke, egui::StrokeKind::Inside);
     match axis {
-        Axis::Horizontal => ui.painter().vline(rect.center().x, rect.y_range(), stroke),
-        Axis::Vertical => ui.painter().hline(rect.x_range(), rect.center().y, stroke),
+        Axis::Horizontal => p.vline(rect.center().x, rect.y_range(), stroke),
+        Axis::Vertical => p.hline(rect.x_range(), rect.center().y, stroke),
     };
-    response
+    p.text(
+        row.left_center() + vec2(35., 0.),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.),
+        INK,
+    );
+    response.on_hover_text("Choose a host for a new pane beside the active session")
 }
 
 pub(super) fn drag_header(response: egui::Response, id: PaneId) -> egui::Response {

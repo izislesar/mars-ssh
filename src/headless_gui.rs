@@ -179,7 +179,8 @@ fn split_and_reconnect_are_clickable_and_independent() {
     assert_eq!(d.app.panes.len(), 3);
     d.size = vec2(920., 560.);
     d.paint(vec![]);
-    d.click("×", 0);
+    // The first × closes the entire tab, not a single pane.
+    d.click("×", 1);
     assert_eq!(d.app.panes.len(), 2);
     assert!(d.app.panes.values().all(|p| p.session.is_none()));
 }
@@ -383,4 +384,91 @@ fn server_key_requires_a_separate_explicit_confirmation() {
     assert!(answer.try_recv().is_err());
     d.click("Trust and continue", 0);
     assert_eq!(&*answer.try_recv().unwrap(), "yes");
+}
+
+#[test]
+fn held_edge_selects_history_and_wheel_extends_it_only_in_source_pane() {
+    let mut d = Desktop::new();
+    d.demo();
+    d.split(Axis::Horizontal);
+    d.settle();
+    let mut stream = "\x1b[2J\x1b[H".to_owned();
+    for n in 0..180 {
+        stream.push_str(&format!("row {n:03}\r\n"));
+    }
+    for pane in d.app.panes.values_mut() {
+        pane.terminal.feed(stream.as_bytes());
+    }
+    d.paint(vec![]);
+    let start = egui::pos2(77., 440.);
+    let top = egui::pos2(18., 83.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    d.paint(vec![Event::PointerMoved(start)]);
+    d.paint(vec![button(start, true)]);
+    d.paint(vec![Event::PointerMoved(top)]);
+    for _ in 0..15 {
+        d.paint(vec![]);
+    }
+    let offset = d.app.panes[&1].terminal.history_position().0;
+    assert!(offset > 1);
+    let anchor = d.app.panes[&1]
+        .terminal
+        .copy_text()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
+    d.paint(vec![
+        Event::PointerMoved(egui::pos2(20., 155.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., 2.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert_eq!(d.app.panes[&1].terminal.history_position().0, offset + 12);
+    d.paint(vec![Event::PointerMoved(top)]);
+    d.paint(vec![button(top, false)]);
+    let stopped = d.app.panes[&1].terminal.history_position().0;
+    d.settle();
+    assert_eq!(d.app.panes[&1].terminal.history_position().0, stopped);
+    assert_eq!(d.app.panes[&2].terminal.history_position().0, 0);
+    let copy = d.app.panes[&1].terminal.copy_text();
+    assert!(copy.ends_with(&anchor));
+    assert!(copy.lines().count() > d.app.panes[&1].rows as usize);
+    assert!(d.visible("Back to live"));
+    d.click("Back to live", 0);
+    assert_eq!(d.app.panes[&1].terminal.history_position().0, 0);
+}
+
+#[test]
+fn scrolling_from_a_background_pane_local_control_restores_its_focus() {
+    let mut d = Desktop::with_app(Mars::demo_hosts());
+    d.key(Key::Enter, Modifiers::NONE);
+    let first = d.app.active;
+    d.click("Split right", 0);
+    d.settle();
+    d.click("fra-01", 0);
+    d.settle();
+    let second = d.app.active;
+    assert_ne!(first, second);
+    d.app
+        .panes
+        .get_mut(&first)
+        .unwrap()
+        .terminal
+        .feed(&b"test\r\n".repeat(150));
+    d.paint(vec![]);
+    d.click("Scrollback", 0);
+    d.settle();
+    d.assert_terminal_focus(first);
+    assert!(d.app.panes[&first].terminal.history_position().0 > 0);
+    d.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(d.app.panes[&first].terminal.history_position().0, 0);
+    assert_eq!(d.app.panes[&second].terminal.history_position().0, 0);
 }

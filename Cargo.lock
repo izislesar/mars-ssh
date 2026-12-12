@@ -1228,8 +1228,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mars-ssh"
-version = "0.2.6"
+version = "0.4.0"
 dependencies = [
+ "ab_glyph",
  "alacritty_terminal",
  "eframe",
  "egui-winit",

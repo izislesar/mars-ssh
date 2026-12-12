@@ -27,11 +27,13 @@ pkgs.rustPlatform.buildRustPackage {
   postPatch = ''
     substituteInPlace src/credentials.rs \
       --replace-fail "/usr/bin/secret-tool" "${lib.getBin pkgs.libsecret}/bin/secret-tool"
+    substituteInPlace src/typography.rs --replace-fail "/usr/bin/fc-match" "${lib.getBin pkgs.fontconfig}/bin/fc-match"
     substituteInPlace src/session.rs \
       --replace-fail "/usr/bin/ssh" "${pkgs.openssh}/bin/ssh" \
       --replace-fail "/bin/bash" "${pkgs.bashInteractive}/bin/bash"
   '';
   postInstall = ''
+    install -Dm644 -t "$out/share/licenses/mars-ssh" assets/fonts/*-OFL.txt
     desktop-file-validate packaging/${app}.desktop
     install -Dm644 packaging/${app}.desktop "$out/share/applications/${app}.desktop"
     install -Dm644 packaging/${app}.svg "$out/share/icons/hicolor/scalable/apps/${app}.svg"

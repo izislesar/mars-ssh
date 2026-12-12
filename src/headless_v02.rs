@@ -305,20 +305,19 @@ fn change_tabs_preserves_both_sessions_and_unsent_draft() {
 }
 
 #[test]
-fn tree_host_drag_to_center_cancels_but_right_edge_opens_a_live_split() {
+fn cancel_preserves_the_original_session_then_picker_opens_a_live_split() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.key(Key::Enter, Modifiers::NONE);
     let first = d.app.active;
     assert!(d.app.panes[&first].demonstrated);
-    // Expand the group by its disclosure chevron (before the folder icon).
-    let production = d.position("Production", 0);
-    d.click_at(pos2(26., production.y));
-    let host = d.position("fra-01", 0);
-    let middle = pos2(d.size.x * 0.60, d.size.y * 0.5);
-    d.drag(host, middle);
+    d.click("Split right", 0);
+    d.settle();
+    d.click("Cancel", 0);
     assert_eq!(d.app.panes.len(), 1);
     assert_eq!(d.app.active, first);
-    d.drag(host, pos2(d.size.x - 20., middle.y));
+    d.click("Split right", 0);
+    d.settle();
+    d.click("fra-01", 0);
     let second = d.app.active;
     assert_ne!(first, second);
     assert_eq!(d.app.panes[&second].title, "fra-01");
@@ -342,17 +341,16 @@ fn tree_host_drag_to_center_cancels_but_right_edge_opens_a_live_split() {
 }
 
 #[test]
-fn tree_host_fills_a_vacated_pane_without_opening_a_new_tab() {
+fn picker_fills_a_vacated_pane_without_opening_a_new_tab() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.key(Key::Enter, Modifiers::NONE);
     let id = d.app.active;
     d.click("Stop", 0);
     d.click("New host", 0);
     assert!(d.app.panes[&id].session.is_none());
-    let production = d.position("Production", 0);
-    d.click_at(pos2(26., production.y));
-    let host = d.position("fra-01", 0);
-    d.drag(host, pos2(d.size.x * 0.60, d.size.y * 0.5));
+    d.click("Choose host", 0);
+    d.settle();
+    d.click("fra-01", 0);
     assert_eq!(d.app.active, id);
     assert!(matches!(d.app.layout, Layout::Pane(i) if i==id));
     assert_eq!(d.app.panes.len(), 1);
@@ -362,13 +360,13 @@ fn tree_host_fills_a_vacated_pane_without_opening_a_new_tab() {
 }
 
 #[test]
-fn selected_host_shortcut_opens_the_second_terminal_below() {
+fn picker_opens_a_different_host_below() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.key(Key::Enter, Modifiers::NONE);
     let first = d.app.active;
-    d.click("Hosts", 0);
-    d.key(Key::ArrowDown, Modifiers::NONE);
-    d.leader(Key::B);
+    d.click("Split below", 0);
+    d.settle();
+    d.click("fra-01", 0);
     assert!(matches!(
         d.app.layout,
         Layout::Split {
@@ -554,7 +552,7 @@ impl Desktop {
         response.rect
     }
 
-    fn assert_terminal_focus(&self, id: PaneId) {
+    pub(super) fn assert_terminal_focus(&self, id: PaneId) {
         assert_eq!(self.app.active, id);
         let focus = self.app.panes[&id].terminal_focus_id.unwrap();
         assert!(
@@ -570,15 +568,13 @@ fn nested_drag_and_resize_keep_the_active_pty_and_disjoint_terminal_bounds() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.key(Key::Enter, Modifiers::NONE);
     let first = d.app.active;
-    let group = d.position("Production", 0);
-    d.click_at(pos2(26., group.y));
-    let host = d.position("fra-01", 0);
-    let dest = d.terminal_bounds(first);
-    d.drag(host, dest.right_center());
+    d.click("Split right", 0);
+    d.settle();
+    d.click("fra-01", 0);
     let right = d.app.active;
-    let host = d.position("ams-02", 0);
-    let dest = d.terminal_bounds(right);
-    d.drag(host, dest.center_bottom());
+    d.click("Split below", 0);
+    d.settle();
+    d.click("ams-02", 0);
     let bottom = d.app.active;
     assert_eq!(d.app.panes.len(), 3);
     let large = vec2(1440., 900.);
@@ -611,7 +607,10 @@ fn divider_drag_resizes_the_pty_without_redirecting_or_dropping_focus() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.key(Key::Enter, Modifiers::NONE);
     let left = d.app.active;
-    d.split(Axis::Horizontal);
+    d.click("Split right", 0);
+    d.settle();
+    d.click("fra-01", 0);
+    d.settle();
     let right = d.app.active;
     d.assert_terminal_focus(right);
     let a = d.terminal_bounds(left);

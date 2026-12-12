@@ -99,23 +99,23 @@ fn editor_backdrop_never_dims_the_moving_sheet() {
 }
 
 #[test]
-fn drag_previews_name_the_target_only_when_dropping_would_act() {
-    use crate::hosts_view::{HostDrag, HostDragOrigin};
+fn workspace_picker_current_host_requires_an_explicit_choice() {
     let mut d = Desktop::with_app(Mars::demo_hosts());
     d.key(Key::Enter, Modifiers::NONE);
+    d.click("Split right", 0);
     d.settle();
-    egui::DragAndDrop::set_payload(&d.ctx, HostDrag("fra-01".into(), HostDragOrigin::Tree));
-    for (point, title) in [
-        (pos2(280., 380.), "Split left"),
-        (pos2(1380., 380.), "Split right"),
-        (pos2(850., 65.), "Split above"),
-        (pos2(850., 740.), "Split below"),
-    ] {
-        d.paint(vec![Event::PointerMoved(point)]);
-        assert!(d.visible(title), "{point:?} missing {title}");
-        d.paint(vec![Event::PointerMoved(pos2(850., 380.))]);
-        assert!(!d.visible(title));
-    }
+    d.paint(vec![Event::Text("nyc-api".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(d.app.panes.len(), 1);
+    d.key(Key::ArrowDown, Modifiers::NONE);
+    d.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(d.app.panes.len(), 2);
+    assert!(
+        d.app
+            .panes
+            .values()
+            .all(|p| p.title == "nyc-api" && p.session.is_some())
+    );
 }
 
 #[test]
@@ -425,15 +425,14 @@ fn workflow_resume_returns_to_live_split_in_another_tab_without_new_session() {
         d.paint(vec![]);
         d.key(Key::Enter, Modifiers::NONE);
         let first = d.app.active;
-        d.click("Hosts", 0);
-        d.key(Key::ArrowDown, Modifiers::NONE);
-        if d.visible("Split") {
-            d.click("Split", 0);
-        }
         d.click("Split right", 0);
+        d.settle();
+        d.paint(vec![Event::Text("nyc-db".into())]);
+        d.key(Key::Enter, Modifiers::NONE);
         let second = d.app.active;
         assert_ne!(first, second);
         d.click("Hosts", 0);
+        d.key(Key::ArrowDown, Modifiers::NONE);
         d.key(Key::ArrowDown, Modifiers::NONE);
         d.key(Key::Enter, Modifiers::NONE);
         assert_eq!(d.app.panes.len(), 3);
@@ -459,4 +458,201 @@ fn workflow_resume_returns_to_live_split_in_another_tab_without_new_session() {
         assert_eq!(d.app.active, second);
         assert_eq!(d.app.panes.len(), 3);
     }
+}
+
+#[test]
+fn workspace_picker_is_terminal_only_on_compact_and_wide_displays() {
+    for size in [SMALL, LARGE] {
+        let mut d = Desktop::with_app(Mars::demo_hosts());
+        d.size = size;
+        d.settle();
+        d.key(Key::Enter, Modifiers::NONE);
+        d.settle();
+        assert!(d.visible("Split right") && d.visible("Split below"));
+        d.click("Hosts", 0);
+        d.settle();
+        assert!(!d.visible("Split") && !d.visible("Split right") && !d.visible("Split below"));
+        d.key(Key::Space, Modifiers::NONE);
+        d.settle();
+        assert!(!d.visible("Split right") && !d.visible("Split below"));
+        d.key(Key::R, Modifiers::NONE);
+        assert!(d.app.screen == Screen::Hosts);
+        assert_eq!(d.app.panes.len(), 1);
+    }
+}
+
+#[test]
+fn workspace_picker_filters_without_typing_in_pty_and_escape_restores_focus() {
+    let mut d = Desktop::with_app(Mars::demo_hosts());
+    d.key(Key::Enter, Modifiers::NONE);
+    let source = d.app.active;
+    d.click("Split right", 0);
+    d.settle();
+    assert!(d.visible("Choose a host"));
+    d.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(d.app.panes.len(), 1);
+    d.paint(vec![Event::Text("do not send".into())]);
+    d.key(Key::ArrowDown, Modifiers::NONE);
+    d.key(Key::Escape, Modifiers::NONE);
+    d.settle();
+    d.assert_terminal_focus(source);
+    assert_eq!(d.app.panes.len(), 1);
+    d.paint(vec![Event::Text("printf 'focus-%s' kept".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    d.wait_for_output_in(source, "focus-kept");
+    assert!(
+        !d.app.panes[&source]
+            .terminal
+            .copy_text()
+            .contains("do not send")
+    );
+    d.click("Split below", 0);
+    d.settle();
+    d.paint(vec![Event::Text("192.0.2.11".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    d.settle();
+    assert_eq!(d.app.panes[&source].title, "nyc-api");
+    assert_eq!(d.app.panes[&d.app.active].title, "fra-01");
+    assert!(matches!(
+        d.app.layout,
+        Layout::Split {
+            axis: Axis::Vertical,
+            ..
+        }
+    ));
+    d.assert_terminal_focus(d.app.active);
+}
+
+#[test]
+fn workspace_picker_keeps_the_pending_draft_local_on_escape_and_enter() {
+    let mut d = Desktop::with_app(Mars::demo_hosts());
+    d.key(Key::Enter, Modifiers::NONE);
+    let source = d.app.active;
+    d.click("Draft", 0);
+    d.paint(vec![Event::Text("echo never-forward".into())]);
+    d.click("Split right", 0);
+    d.settle();
+    d.paint(vec![Event::Text("new host".into())]);
+    d.key(Key::Escape, Modifiers::NONE);
+    d.settle();
+    d.paint(vec![Event::Text("-draft".into())]);
+    assert_eq!(d.app.panes[&source].draft.text, "echo never-forward-draft");
+    d.click("Split right", 0);
+    d.settle();
+    d.paint(vec![Event::Text("production gleb".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    d.settle();
+    assert_eq!(d.app.panes[&d.app.active].title, "fra-01");
+    assert_eq!(d.app.panes[&source].draft.text, "echo never-forward-draft");
+    assert!(
+        d.app
+            .panes
+            .values()
+            .all(|p| !p.terminal.copy_text().contains("never-forward"))
+    );
+}
+
+#[test]
+fn workspace_picker_quick_connect_never_uses_an_unrelated_saved_selection() {
+    for mut d in [Desktop::new(), Desktop::with_app(Mars::demo_hosts())] {
+        let empty = d.app.profiles.profiles.is_empty();
+        if empty {
+            d.demo();
+        } else {
+            d.key(Key::Enter, Modifiers::NONE);
+        }
+        let source = d.app.active;
+        d.click("Split right", 0);
+        d.settle();
+        if empty {
+            assert!(d.visible("No saved hosts"));
+        }
+        assert_eq!(d.app.panes.len(), 1);
+        d.click("Quick connect", 0);
+        d.settle();
+        assert_eq!(d.app.panes.len(), 2);
+        assert!(d.app.panes[&source].session.is_some());
+        let target = &d.app.panes[&d.app.active];
+        assert!(
+            target.session.is_none() && target.profile_alias.is_none() && target.target.is_none()
+        );
+        assert!(d.visible("Start an SSH session"));
+        d.click("Connect", 0);
+        assert!(d.app.panes[&source].session.is_some());
+        assert!(d.app.panes[&d.app.active].details.is_some());
+    }
+}
+
+#[test]
+fn workspace_picker_refuses_to_retarget_when_the_active_pane_changed() {
+    let mut d = Desktop::with_app(Mars::demo_hosts());
+    d.key(Key::Enter, Modifiers::NONE);
+    let source = d.app.active;
+    d.click("Split right", 0);
+    d.settle();
+    d.click("fra-01", 0);
+    d.settle();
+    d.click("Split below", 0);
+    d.settle();
+    d.paint(vec![Event::Text("ams".into())]);
+    d.app.active = source;
+    d.key(Key::Enter, Modifiers::NONE);
+    d.settle();
+    assert_eq!(d.app.panes.len(), 2);
+    assert!(!d.visible("Choose a host"));
+    assert!(d.app.panes.values().all(|p| p.session.is_some()));
+}
+
+#[test]
+fn workspace_picker_separates_demo_shell_input_and_preserves_resize() {
+    let mut d = Desktop::with_app(Mars::demo_hosts());
+    d.key(Key::Enter, Modifiers::NONE);
+    let source = d.app.active;
+    d.paint(vec![Event::Text("printf 'first-%s\\n' one".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    d.wait_for_output_in(source, "first-one");
+    d.click("Split right", 0);
+    d.settle();
+    d.paint(vec![Event::Text("ams".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    d.settle();
+    let dest = d.app.active;
+    assert_ne!(source, dest);
+    d.paint(vec![Event::Text("printf 'second-%s\\n' two".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    d.wait_for_output_in(dest, "second-two");
+    for size in [SMALL, LARGE] {
+        d.size = size;
+        d.settle();
+        let a = d.app.panes[&source].terminal.copy_text();
+        let b = d.app.panes[&dest].terminal.copy_text();
+        assert!(
+            a.contains("first-one") && !a.contains("second-two"),
+            "source {size:?} {a:?}"
+        );
+        assert!(
+            b.contains("second-two") && !b.contains("first-one"),
+            "destination {size:?} {b:?}"
+        );
+    }
+}
+
+#[test]
+fn compact_tree_exposes_groups_and_members_without_scrolling_past_navigation() {
+    let mut d = Desktop::with_app(Mars::demo_hosts());
+    d.size = SMALL;
+    d.settle();
+    d.click("Hosts tree", 0);
+    d.settle();
+    assert!(d.visible("Production") && d.visible("Staging") && d.visible("Personal"));
+    let group = d.position("Production", 0);
+    d.click_at(pos2(26., group.y));
+    d.settle();
+    let alias = d.position("fra-01", 0);
+    assert!(alias.x < 220.);
+    d.click_at(alias);
+    d.settle();
+    assert!(d.visible("4 / 8"));
+    assert!(d.app.screen == Screen::Hosts);
+    assert!(d.app.panes.values().all(|p| p.session.is_none()));
 }

@@ -18,15 +18,6 @@ pub struct HostRow {
     pub last_used: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostDragOrigin {
-    Tree,
-    Table,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostDrag(pub String, pub HostDragOrigin);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     Hosts,
@@ -40,8 +31,6 @@ pub enum HostAction {
     Delete(String),
     Connect(String),
     Resume(String),
-    SplitRight(String),
-    SplitBelow(String),
     Keys,
     Settings,
 }
@@ -66,7 +55,7 @@ impl Filter {
     }
 }
 
-fn matches_query(h: &HostRow, query: &str) -> bool {
+pub(super) fn matches_query(h: &HostRow, query: &str) -> bool {
     // All terms must describe this same host. Numeric terms may be ports
     // but still match address fragments and numeric aliases.
     query.split_whitespace().all(|term| {
@@ -85,7 +74,7 @@ fn matches_query(h: &HostRow, query: &str) -> bool {
 }
 
 impl HostRow {
-    fn endpoint(&self) -> String {
+    pub(super) fn endpoint(&self) -> String {
         let mut endpoint = String::new();
         if !self.user.is_empty() {
             endpoint.push_str(&self.user);
@@ -112,7 +101,6 @@ pub struct HostsView {
     focus_search: bool,
     groups: Vec<String>,
     expanded: BTreeSet<String>,
-    split_target: Option<String>,
     key_selection: bool,
     offset: f32,
     last_index: Option<usize>,
@@ -152,10 +140,6 @@ impl HostsView {
                 self.filter = Filter::All;
             }
         }
-    }
-
-    pub fn set_split_target(&mut self, target: Option<String>) {
-        self.split_target = target;
     }
 
     fn visible<'a>(&mut self, hosts: &'a [HostRow]) -> Vec<&'a HostRow> {
@@ -208,10 +192,11 @@ fn last_used(host: &HostRow, now: u64) -> String {
 }
 
 use mars_ssh::layout::{
-    ACCENT, BG, BORDER, CONNECTED, HOVER, MUTED, ON_ACCENT, PANEL, SELECTED, STARRED, TEXT,
+    ACCENT, BG, BORDER, CONNECTED, HOVER, MUTED, ON_ACCENT, PANEL, RAISED, SELECTED, STARRED,
+    SURFACE, TEXT,
 };
 
-const ROW: f32 = 52.;
+const ROW: f32 = 48.;
 const CONTROL: f32 = 44.;
 
 /// Paint-only transitions. Never move a hit target or defer a change to selection.
@@ -307,7 +292,7 @@ fn outline(p: &Painter, r: Rect, radius: u8, color: Color32, width: f32) {
 }
 
 /// A single physical line. Truncation does not change the stored or copied value.
-fn text(p: &Painter, r: Rect, s: &str, font: FontId, ink: Color32) {
+pub(super) fn text(p: &Painter, r: Rect, s: &str, font: FontId, ink: Color32) {
     if r.width() <= 0. {
         return;
     }
@@ -334,8 +319,6 @@ enum Icon {
     Key,
     Gear,
     More,
-    SplitRight,
-    SplitBelow,
     Edit,
     Enter,
     Clear,
@@ -435,14 +418,6 @@ fn icon(p: &Painter, c: Pos2, which: Icon, ink: Color32) {
                 p.circle_filled(c + vec2(x, 0.), 1.6, ink);
             }
         }
-        Icon::SplitRight | Icon::SplitBelow => {
-            outline(p, Rect::from_center_size(c, vec2(18., 16.)), 1, ink, 1.5);
-            if matches!(which, Icon::SplitRight) {
-                path(&[(0., -7.), (0., 7.)]);
-            } else {
-                path(&[(-8., 0.), (8., 0.)]);
-            }
-        }
         Icon::Edit => path(&[
             (-7., 7.),
             (-6., 3.),
@@ -507,14 +482,14 @@ fn button(
     } else {
         (if hover { SELECTED } else { PANEL }, TEXT)
     };
-    p.rect_filled(r, 6, fill);
+    p.rect_filled(r, 2, fill);
     if !primary || !enabled {
-        outline(p, r, 6, if enabled { ACCENT } else { BORDER }, 1.);
+        outline(p, r, 2, if hover { ACCENT } else { BORDER }, 1.);
     }
     if resp.has_focus() {
-        outline(p, r.expand(3.), 7, ACCENT, 2.);
+        outline(p, r.expand(2.), 2, ACCENT, 1.);
     }
-    let font = FontId::proportional(16.);
+    let font = FontId::proportional(15.);
     let w = p.layout_no_wrap(label.into(), font.clone(), ink).size().x;
     let extra = if glyph.is_some() { 28. } else { 0. };
     let x = r.center().x - (w + extra) * 0.5;
@@ -535,43 +510,6 @@ fn button(
         ink,
     );
     resp
-}
-
-fn drag(resp: &Response, h: &HostRow, origin: HostDragOrigin) {
-    if resp.drag_started() {
-        resp.dnd_set_drag_payload(HostDrag(h.id.clone(), origin));
-    }
-    if resp.dragged()
-        && let Some(ptr) = resp.interact_pointer_pos()
-    {
-        resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        let painter = resp.ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Tooltip,
-            resp.id.with("drag"),
-        ));
-        // Edge docking is the common case: flip the badge rather than
-        // clipping the host name or putting it under the pointer.
-        let viewport = resp.ctx.content_rect().shrink(4.);
-        let size = vec2(178., 34.).min(viewport.size());
-        let gap = vec2(12., 14.);
-        let mut start = ptr + gap;
-        if start.x + size.x > viewport.right() {
-            start.x = ptr.x - size.x - gap.x;
-        }
-        if start.y + size.y > viewport.bottom() {
-            start.y = ptr.y - size.y - gap.y;
-        }
-        let r = Rect::from_min_size(start.clamp(viewport.min, viewport.max - size), size);
-        painter.rect_filled(r, 6, SELECTED);
-        outline(&painter, r, 6, ACCENT, 1.);
-        text(
-            &painter,
-            r.shrink2(vec2(10., 0.)),
-            &h.alias,
-            FontId::monospace(14.),
-            TEXT,
-        );
-    }
 }
 
 fn host_menu(ui: &mut Ui, h: &HostRow, action: &mut Option<HostAction>) {
@@ -610,9 +548,22 @@ fn nav(
 ) -> Response {
     let resp = control(ui, r, ("nav", title), title, true);
     let p = ui.painter();
-    motion.highlight(ui, resp.id, r, 6, resp.hovered(), selected);
+    motion.highlight(ui, resp.id, r, 1, resp.hovered(), selected);
+    if selected {
+        p.rect_filled(col(r, 0., 2.), 0, ACCENT);
+    }
     if resp.has_focus() {
         outline(p, r, 6, ACCENT, 2.);
+    }
+    if r.width() < 130. {
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            title,
+            FontId::proportional(13.),
+            if selected { ACCENT } else { TEXT },
+        );
+        return resp;
     }
     icon(
         p,
@@ -624,8 +575,8 @@ fn nav(
         p,
         col(r, 50., r.width() - 84.),
         title,
-        FontId::proportional(16.),
-        if selected { TEXT } else { MUTED },
+        FontId::proportional(15.5),
+        if selected { ACCENT } else { TEXT },
     );
     if let Some(n) = count {
         p.text(
@@ -644,37 +595,29 @@ impl HostsView {
         self.motion.begin(ui.ctx());
         let r = ui.available_rect_before_wrap();
         let p = ui.painter();
-        p.rect_filled(r, 0, PANEL);
+        p.rect_filled(r, 0, SURFACE);
         p.vline(r.right() - 0.5, r.y_range(), (1., BORDER));
         let content = r.shrink2(vec2(10., 0.));
-        let bottom = (r.height() - 99.).max(0.);
+        let compact = r.height() < 470.;
+        let bottom = (r.height() - if compact { 46. } else { 99. }).max(0.);
         p.hline(content.shrink(6.).x_range(), r.top() + bottom, (1., BORDER));
         let mut action = None;
-        if nav(
-            ui,
-            &mut self.motion,
-            band(content, bottom + 5., CONTROL),
-            "Key manager",
-            Icon::Key,
-            false,
-            None,
-        )
-        .clicked()
+        for (i, (name, glyph, act)) in [
+            ("Key manager", Icon::Key, HostAction::Keys),
+            ("Settings", Icon::Gear, HostAction::Settings),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            action = Some(HostAction::Keys);
-        }
-        if nav(
-            ui,
-            &mut self.motion,
-            band(content, bottom + 49., CONTROL),
-            "Settings",
-            Icon::Gear,
-            false,
-            None,
-        )
-        .clicked()
-        {
-            action = Some(HostAction::Settings);
+            let item = if compact {
+                let w = content.width() / 2.;
+                col(band(content, bottom + 4., 38.), w * i as f32, w)
+            } else {
+                band(content, bottom + 5. + CONTROL * i as f32, CONTROL)
+            };
+            if nav(ui, &mut self.motion, item, name, glyph, false, None).clicked() {
+                action = Some(act);
+            }
         }
 
         let mut tree = ui.new_child(
@@ -688,14 +631,25 @@ impl HostsView {
             .id_salt("group-scroll")
             .auto_shrink([false, false])
             .show(&mut tree, |ui| {
-                ui.add_space(24.);
+                // Keep all nav, folder, and child controls on one measured grid.
+                // A floating scrollbar must not shift rows as a branch expands.
+                let nav_width = (content.width() - 5.).max(60.);
+                ui.add_space(if compact { 8. } else { 24. });
                 let starred = hosts.iter().filter(|h| h.starred).count();
-                for (title, glyph, filter, count) in [
+                let segmented = compact.then(|| ui.allocate_space(vec2(nav_width, 34.)).1);
+                for (index, (title, glyph, filter, count)) in [
                     ("All hosts", Icon::List, Filter::All, Some(hosts.len())),
                     ("Starred", Icon::Star(0.), Filter::Starred, Some(starred)),
                     ("Recent", Icon::Recent, Filter::Recent, None),
-                ] {
-                    let (_, r) = ui.allocate_space(vec2(ui.available_width(), CONTROL));
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let r = if let Some(row) = segmented {
+                        col(row, nav_width * index as f32 / 3., nav_width / 3.)
+                    } else {
+                        ui.allocate_space(vec2(nav_width, CONTROL)).1
+                    };
                     if nav(
                         ui,
                         &mut self.motion,
@@ -714,8 +668,9 @@ impl HostsView {
                         action = Some(HostAction::Hosts);
                     }
                 }
-                ui.add_space(18.);
-                let (_, heading) = ui.allocate_space(vec2(ui.available_width(), 59.));
+                ui.add_space(if compact { 6. } else { 18. });
+                let (_, heading) =
+                    ui.allocate_space(vec2(nav_width, if compact { 35. } else { 59. }));
                 let heading = heading.shrink2(vec2(10., 0.));
                 ui.painter()
                     .hline(heading.x_range(), heading.top(), (1., BORDER));
@@ -723,8 +678,8 @@ impl HostsView {
                     ui.painter(),
                     heading,
                     "G R O U P S",
-                    FontId::proportional(13.),
-                    TEXT,
+                    FontId::monospace(11.),
+                    MUTED,
                 );
                 let add = control(
                     ui,
@@ -762,15 +717,18 @@ impl HostsView {
                     .collect();
                 for (name, mut members) in ordered.into_iter().chain(groups) {
                     let display = if name.is_empty() { "Ungrouped" } else { name };
-                    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 42.));
+                    let (_, r) =
+                        ui.allocate_space(vec2(nav_width, if compact { 35. } else { 42. }));
                     let open = self.expanded.contains(name);
                     if ui.is_rect_visible(r) {
                         let count = ui.painter().layout_no_wrap(
                             members.len().to_string(),
-                            FontId::proportional(16.),
+                            FontId::monospace(13.),
                             TEXT,
                         );
-                        let end_width = (count.size().x + 23.).max(42.);
+                        let menu_width = 28.;
+                        let badge_width = (count.size().x + 12.).max(24.);
+                        let end_width = menu_width + badge_width + 4.;
                         let expand = control(
                             ui,
                             col(r, 0., 32.),
@@ -780,7 +738,7 @@ impl HostsView {
                         );
                         let pick = control(
                             ui,
-                            col(r, 32., r.width() - end_width - 24.),
+                            col(r, 32., r.width() - menu_width - 32.),
                             ("group", name),
                             display,
                             true,
@@ -788,11 +746,14 @@ impl HostsView {
                         .on_hover_text(display);
                         let active = matches!(&self.filter,Filter::Group(g) if g==name);
                         let p = ui.painter();
+                        if open {
+                            p.rect_filled(r.shrink2(vec2(0., 2.)), 1, RAISED);
+                        }
                         self.motion.highlight(
                             ui,
                             pick.id,
                             r,
-                            6,
+                            1,
                             pick.hovered() || expand.hovered(),
                             active,
                         );
@@ -805,10 +766,15 @@ impl HostsView {
                                     .fade(ui.ctx(), expand.id.with("turn"), open, 0.14);
                             icon(p, expand.rect.center(), Icon::Expand(turn), MUTED);
                         }
-                        icon(p, r.left_center() + vec2(48., 0.), Icon::Folder, TEXT);
+                        icon(
+                            p,
+                            r.left_center() + vec2(42., 0.),
+                            Icon::Folder,
+                            if active || open { ACCENT } else { MUTED },
+                        );
                         text(
                             p,
-                            col(r, 68., r.width() - 68. - end_width),
+                            col(r, 58., r.width() - 58. - end_width),
                             display,
                             FontId::proportional(16.),
                             TEXT,
@@ -829,21 +795,31 @@ impl HostsView {
                         }
                         let more = control(
                             ui,
-                            col(r, r.width() - end_width + 8., end_width - 8.),
+                            col(r, r.width() - menu_width, menu_width),
                             ("group-options", name),
                             "Group options",
                             !name.is_empty(),
                         );
-                        if !name.is_empty()
-                            && (more.hovered() || more.has_focus() || pick.hovered())
-                        {
-                            icon(p, more.rect.center(), Icon::More, ACCENT);
-                        } else {
-                            p.galley(
-                                r.right_center() - vec2(14. + count.size().x, count.size().y / 2.),
-                                count,
-                                TEXT,
+                        let badge = Rect::from_center_size(
+                            r.right_center() - vec2(menu_width + badge_width * 0.5, 0.),
+                            vec2(badge_width, 22.),
+                        );
+
+                        p.galley(badge.center() - count.size() * 0.5, count, MUTED);
+                        if !name.is_empty() {
+                            icon(
+                                p,
+                                more.rect.center(),
+                                Icon::More,
+                                if more.hovered() || more.has_focus() {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                },
                             );
+                            if more.has_focus() {
+                                outline(p, more.rect.shrink2(vec2(1., 8.)), 4, ACCENT, 1.);
+                            }
                         }
                         if !name.is_empty() {
                             let mut group_menu = |ui: &mut Ui| {
@@ -866,40 +842,46 @@ impl HostsView {
                     // Reserve the entire branch but build widgets only within
                     // the visible slice, just as show_rows does for the table.
                     const MEMBER_HEIGHT: f32 = 34.;
-                    let (_, branch) = ui.allocate_space(vec2(
-                        ui.available_width(),
-                        members.len() as f32 * MEMBER_HEIGHT,
-                    ));
+                    let (_, branch) =
+                        ui.allocate_space(vec2(nav_width, members.len() as f32 * MEMBER_HEIGHT));
                     if !ui.is_rect_visible(branch) {
                         continue;
                     }
+                    let guide = branch.left() + 42.;
+                    let last = branch.bottom() - MEMBER_HEIGHT * 0.5;
+
+                    ui.painter().vline(guide, branch.top()..=last, (1., BORDER));
                     let clip = branch.intersect(ui.clip_rect());
                     let start = ((clip.top() - branch.top()) / MEMBER_HEIGHT).floor() as usize;
                     let end = ((clip.bottom() - branch.top()) / MEMBER_HEIGHT).ceil() as usize;
                     members.sort_by_key(|h| !h.starred);
                     for (i, h) in members.into_iter().enumerate().take(end).skip(start) {
                         let r = band(branch, i as f32 * MEMBER_HEIGHT, MEMBER_HEIGHT);
-                        let r = col(r, 28., r.width() - 28.);
+                        ui.painter()
+                            .hline(guide..=guide + 11., r.center().y, (1., BORDER));
+                        let r = col(r, 53., r.width() - 53.);
                         let resp = ui
                             .interact(
                                 r,
                                 ui.make_persistent_id(("tree-host", &h.id)),
-                                Sense::click_and_drag(),
+                                Sense::click(),
                             )
                             .on_hover_ui(|ui| {
                                 ui.label(&h.alias);
                                 ui.monospace(&h.address);
-                                ui.label("Drag to a terminal");
+                                ui.label("Double-click to connect");
                             });
                         resp.widget_info(|| {
                             WidgetInfo::labeled(WidgetType::SelectableLabel, true, &h.alias)
                         });
-                        drag(&resp, h, HostDragOrigin::Tree);
                         let selected = self.selected() == Some(&h.id);
                         let p = ui.painter();
                         self.motion
-                            .highlight(ui, resp.id, r, 5, resp.hovered(), selected);
-                        let dot = r.left_center() + vec2(17., 0.);
+                            .highlight(ui, resp.id, r, 1, resp.hovered(), selected);
+                        if resp.has_focus() {
+                            outline(p, r, 5, ACCENT, 1.);
+                        }
+                        let dot = r.left_center() + vec2(13., 0.);
                         if h.connected {
                             p.circle_filled(dot, 4., CONNECTED);
                         } else {
@@ -907,12 +889,13 @@ impl HostsView {
                         }
                         text(
                             p,
-                            col(r, 33., r.width() - 44.),
+                            col(r, 26., r.width() - 32.),
                             &h.alias,
                             FontId::monospace(15.),
                             TEXT,
                         );
                         if resp.clicked() {
+                            resp.surrender_focus();
                             self.filter = Filter::Group(name.into());
                             self.search.clear();
                             self.selected = Some(h.id.clone());
@@ -964,7 +947,7 @@ fn columns(r: Rect, viewport: f32) -> [Rect; 6] {
 fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
     let id = ui.make_persistent_id("host-search");
     let p = ui.painter().clone();
-    p.rect_filled(r, 6, PANEL);
+    p.rect_filled(r, 1, SURFACE);
     icon(&p, r.left_center() + vec2(23., 0.), Icon::Search, TEXT);
     let has_hint = r.width() >= 410. && query.is_empty();
     let reserve = if has_hint && r.width() >= 540. {
@@ -1018,9 +1001,9 @@ fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
         response.surrender_focus();
     }
     if response.has_focus() {
-        outline(&p, r, 6, ACCENT, 2.);
+        p.hline(r.x_range(), r.bottom(), (2., ACCENT));
     } else {
-        outline(&p, r, 6, MUTED.gamma_multiply(0.55), 1.);
+        p.hline(r.x_range(), r.bottom(), (1., BORDER));
     }
     if has_hint && query.is_empty() {
         for (dx, label) in [(60., "Space F"), (150., "Ctrl+F")] {
@@ -1028,8 +1011,7 @@ fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
                 continue;
             }
             let k = Rect::from_center_size(r.right_center() - vec2(dx, 0.), vec2(82., 26.));
-            p.rect_filled(k, 4, HOVER);
-            outline(&p, k, 4, BORDER, 1.);
+            p.vline(k.left(), k.shrink(5.).y_range(), (1., BORDER));
             p.text(
                 k.center(),
                 Align2::CENTER_CENTER,
@@ -1060,13 +1042,164 @@ fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
     changed
 }
 
-fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAction> {
+/// A small, static wire landscape. This is profile artwork, not fake
+/// telemetry: repeated rows are derived only from the public display alias.
+fn landscape(p: &Painter, area: Rect, alias: &str) {
+    let p = p.with_clip_rect(area);
+    let phase = alias
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) as f32
+        * 0.00001;
+    let phase = phase.sin() * 0.09;
+    let ridge = |x: f32, z: f32, cx: f32, cz: f32, spread: f32| {
+        let dx = x - cx;
+        let dz = z - cz;
+        (-(dx * dx + dz * dz * 0.42) / spread).exp()
+    };
+    for n in 0..31 {
+        let z = n as f32 / 30.;
+        let mut points = Vec::with_capacity(90);
+        for col in 0..=86 {
+            let x = col as f32 / 86.;
+            let h = ridge(x, z, 0.68 + phase, 0.38, 0.026) * 0.52
+                + ridge(x, z, 0.16 - phase, 0.40, 0.041) * 0.31
+                + ridge(x, z, 0.46, 0.77, 0.012) * 0.16;
+            let f = 1. + 0.045 * (x * 38. + z * 8.).sin() + 0.035 * (x * 63. - z * 11.).cos();
+            points.push(pos2(
+                area.left() + x * area.width(),
+                area.top() + area.height() * (0.62 + z * 0.36 - h * f),
+            ));
+        }
+        let ink = ACCENT.gamma_multiply(0.20 + 0.65 * (1. - (z - 0.42).abs() * 1.7).max(0.));
+        p.add(egui::Shape::line(points, (0.85, ink)));
+    }
+}
+
+fn inspector(ui: &Ui, r: Rect, h: &HostRow) -> Option<HostAction> {
     let p = ui.painter();
-    p.rect_filled(r, 5, PANEL);
+    p.rect_filled(r, 0, SURFACE);
+    p.vline(r.left() + 0.5, r.y_range(), (1., BORDER));
+    let body = r.shrink2(vec2(22., 22.));
+    let (state, ink) = if h.connected {
+        ("CONNECTED", CONNECTED)
+    } else {
+        ("SELECTED HOST", MUTED)
+    };
+    let mark = band(body, 0., 20.);
+    p.circle_filled(mark.left_center() + vec2(4., 0.), 3.5, ink);
+    text(
+        p,
+        col(mark, 18., mark.width() - 18.),
+        state,
+        FontId::monospace(11.5),
+        ink,
+    );
+    let name = band(body, 29., 38.);
+    text(
+        p,
+        name,
+        &h.alias,
+        crate::typography::title(ui.ctx(), 29.),
+        TEXT,
+    );
+    ui.interact(
+        name,
+        ui.make_persistent_id("inspected-name"),
+        Sense::hover(),
+    )
+    .on_hover_text(&h.alias);
+    let endpoint = band(body, 71., 22.);
+    let address = h.endpoint();
+    text(p, endpoint, &address, FontId::monospace(13.), ACCENT);
+    ui.interact(
+        endpoint,
+        ui.make_persistent_id("inspected-address"),
+        Sense::hover(),
+    )
+    .on_hover_text(address);
+    let height = (body.height() - 420.).clamp(0., 172.);
+    let mut y = 122.;
+    if height > 64. {
+        landscape(p, band(r, y + 12., height), &h.alias);
+        y += height + 15.;
+    }
+    let port = h.port.map_or_else(|| "22".into(), |n| n.to_string());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let age = last_used(h, now);
+    for (title, value) in [
+        ("Address", h.address.as_str()),
+        ("User", &h.user),
+        ("Port", &port),
+        ("Group", &h.group),
+        ("Last used", &age),
+    ] {
+        let row = band(body, y, 34.);
+        p.hline(row.x_range(), row.top(), (1., BORDER.gamma_multiply(0.55)));
+        text(
+            p,
+            col(row, 0., 75.),
+            title,
+            FontId::proportional(14.),
+            MUTED,
+        );
+        text(
+            p,
+            col(row, 81., row.width() - 81.),
+            if value.is_empty() { "—" } else { value },
+            FontId::monospace(13.),
+            TEXT,
+        );
+        ui.interact(
+            row,
+            ui.make_persistent_id(("inspected", title)),
+            Sense::hover(),
+        )
+        .on_hover_text(value);
+        y += 34.;
+    }
+    let actions = band(body, body.height() - CONTROL, CONTROL);
+    let edit = col(actions, actions.width() - 73., 73.);
+    if button(ui, edit, "Edit", None, false, true).clicked() {
+        return Some(HostAction::Edit(h.id.clone()));
+    }
+    let connect = col(actions, 0., actions.width() - 82.);
+    if button(
+        ui,
+        connect,
+        "Connect",
+        Some(Icon::Enter),
+        !h.connected,
+        true,
+    )
+    .on_hover_text("Open a new session · Enter")
+    .clicked()
+    {
+        return Some(HostAction::Connect(h.id.clone()));
+    }
+    if h.connected
+        && button(
+            ui,
+            actions.translate(vec2(0., -54.)),
+            "Resume",
+            None,
+            true,
+            true,
+        )
+        .clicked()
+    {
+        return Some(HostAction::Resume(h.id.clone()));
+    }
+    None
+}
+
+fn footer(ui: &Ui, r: Rect, h: &HostRow) -> Option<HostAction> {
+    let p = ui.painter();
+    p.rect_filled(r, 0, SURFACE);
     p.hline(r.x_range(), r.top(), (1., BORDER));
-    p.hline(r.x_range(), r.bottom(), (1., BORDER));
     let can_resume = h.connected && r.width() >= 420.;
-    let compact = r.width() < 745. || (can_resume && r.width() < 930.);
     let tiny = r.width() < 485. || (can_resume && r.width() < 670.);
     let tight = r.width() < 310.;
     let mut end = r.width() - if tight { 6. } else { 10. };
@@ -1077,15 +1210,8 @@ fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAct
     } else {
         101.
     };
-    let split_width = if tight {
-        60.
-    } else if tiny {
-        68.
-    } else {
-        102.
-    };
     let connect_width = if tight {
-        r.width() - 140.
+        r.width() - 90.
     } else if tiny {
         89.
     } else {
@@ -1108,61 +1234,6 @@ fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAct
     .clicked()
     {
         action = Some(HostAction::Edit(h.id.clone()));
-    }
-    let hint = target
-        .map(|t| format!("Split the active pane: {t}"))
-        .unwrap_or_else(|| "Open a session first".into());
-    if compact {
-        let split = button(
-            ui,
-            next(split_width),
-            "Split",
-            (!tiny).then_some(Icon::SplitRight),
-            false,
-            target.is_some(),
-        )
-        .on_hover_text(hint);
-        if target.is_some() {
-            egui::Popup::menu(&split).show(|ui| {
-                if ui.button("Split right").clicked() {
-                    action = Some(HostAction::SplitRight(h.id.clone()));
-                    ui.close();
-                }
-                if ui.button("Split below").clicked() {
-                    action = Some(HostAction::SplitBelow(h.id.clone()));
-                    ui.close();
-                }
-            });
-        }
-    } else {
-        if button(
-            ui,
-            next(165.),
-            "Split below",
-            Some(Icon::SplitBelow),
-            false,
-            target.is_some(),
-        )
-        .on_hover_text(&hint)
-        .clicked()
-            && target.is_some()
-        {
-            action = Some(HostAction::SplitBelow(h.id.clone()));
-        }
-        if button(
-            ui,
-            next(156.),
-            "Split right",
-            Some(Icon::SplitRight),
-            false,
-            target.is_some(),
-        )
-        .on_hover_text(hint)
-        .clicked()
-            && target.is_some()
-        {
-            action = Some(HostAction::SplitRight(h.id.clone()));
-        }
     }
     if button(
         ui,
@@ -1192,7 +1263,21 @@ fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAct
         action = Some(HostAction::Resume(h.id.clone()));
     }
     if !tight {
-        let label = col(r, 13., end - 16.);
+        let pad = if end > 312. && r.height() >= 65. {
+            let square = Rect::from_center_size(r.left_center() + vec2(34., 0.), vec2(42., 42.));
+
+            let c = square.center();
+            let ink = if h.connected { CONNECTED } else { ACCENT };
+            p.add(egui::Shape::line(
+                vec![c + vec2(-9., -6.), c + vec2(-3., 0.), c + vec2(-9., 6.)],
+                (2., ink),
+            ));
+            p.hline(c.x..=c.x + 10., c.y + 6., (2., ink));
+            69.
+        } else {
+            13.
+        };
+        let label = col(r, pad, end - pad - 3.);
         let endpoint = h.endpoint();
         let show_address = label.width() > 108. && !endpoint.is_empty();
         let center = label.height() * 0.5;
@@ -1235,7 +1320,7 @@ fn table_row(
     let hit = ui.interact(
         col(r, 36., r.width() - 72.),
         ui.make_persistent_id(("row", &host.id)),
-        Sense::click_and_drag(),
+        Sense::click(),
     );
     let status = if host.connected {
         "Connected"
@@ -1283,7 +1368,7 @@ fn table_row(
             outline(p, highlight, 3, ACCENT, 2.);
         }
     }
-    p.hline(r.x_range(), r.bottom(), (1., BORDER));
+
     let fill = motion.fade(ui.ctx(), star.id.with("fill"), host.starred, 0.13);
     let over = motion.fade(ui.ctx(), star.id.with("over"), star.hovered(), 0.10);
     icon(
@@ -1317,14 +1402,14 @@ fn table_row(
     {
         let value = values[i];
         let font = match i {
-            0 => FontId::monospace(16.),
-            1 | 3 => FontId::monospace(15.),
+            0 => FontId::monospace(15.),
+            1..=3 => FontId::monospace(13.5),
             _ => FontId::proportional(15.),
         };
         let color = match i {
             5 if host.connected => CONNECTED,
             0 if selected => ACCENT,
-            0 | 1 => TEXT,
+            0 => TEXT,
             _ if selected => TEXT,
             _ => MUTED,
         };
@@ -1348,14 +1433,13 @@ fn table_row(
     if opts.has_focus() {
         outline(p, opts.rect.shrink(2.), 5, ACCENT, 2.);
     }
-    let picked = hit.clicked() || hit.drag_started() || opts.clicked() || hit.secondary_clicked();
+    let picked = hit.clicked() || opts.clicked() || hit.secondary_clicked();
     if hit.double_clicked() {
         action = Some(HostAction::Connect(host.id.clone()));
     }
-    drag(&hit, host, HostDragOrigin::Table);
     hit.context_menu(|ui| host_menu(ui, host, &mut action));
     egui::Popup::menu(&opts).show(|ui| host_menu(ui, host, &mut action));
-    hit.on_hover_cursor(egui::CursorIcon::Grab)
+    hit.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
             ui.label(format!("{} · {status}", host.alias));
             ui.monospace(&host.address);
@@ -1392,6 +1476,12 @@ impl HostsView {
             .size()
             .x
             .ceil();
+        // A 590-point window with its rail open already shows the active
+        // group. Prefer the useful count over a second, two-letter chip.
+        if r.width() < 96. {
+            text(p, r, &summary, font, MUTED);
+            return;
+        }
         let offset = if r.width() >= w + if scope.is_some() { 92. } else { 0. } {
             text(p, col(r, 0., w + 1.), &summary, font, MUTED);
             w + 16.
@@ -1512,8 +1602,21 @@ impl HostsView {
         let bounds = ui.available_rect_before_wrap();
         let viewport = ui.ctx().content_rect().width();
         let short = bounds.height() < 520.;
-        let padding = if bounds.width() < 700. { 16. } else { 36. };
-        let r = bounds.shrink2(vec2(padding, 0.));
+        let inspect = bounds.width() >= 1040. && bounds.height() >= 548. && !hosts.is_empty();
+        let card = col(bounds, bounds.width() - 280., 280.);
+        let table = if inspect {
+            col(bounds, 0., bounds.width() - 280.)
+        } else {
+            bounds
+        };
+        let padding = if table.width() < 700. {
+            16.
+        } else if inspect {
+            22.
+        } else {
+            36.
+        };
+        let r = table.shrink2(vec2(padding, 0.));
         if r.width() < 200. {
             return None;
         }
@@ -1524,9 +1627,13 @@ impl HostsView {
         let add_width = if r.width() < 275. { 115. } else { 145. };
         text(
             &p,
-            col(head, 0., 118_f32.min(r.width() - add_width - 5.)),
-            "Hosts",
-            FontId::proportional(32.),
+            col(head, 0., 149_f32.min(r.width() - add_width - 5.)),
+            if r.width() > 465. {
+                "Inventory"
+            } else {
+                "Hosts"
+            },
+            crate::typography::title(ui.ctx(), if r.width() > 465. { 29. } else { 24. }),
             TEXT,
         );
         if button(
@@ -1534,7 +1641,7 @@ impl HostsView {
             col(head, r.width() - add_width, add_width),
             "Add host",
             Some(Icon::Add),
-            true,
+            false,
             true,
         )
         .clicked()
@@ -1573,12 +1680,20 @@ impl HostsView {
         let rows = self.visible(hosts);
         self.scope_summary(
             ui,
-            col(head, 102., r.width() - add_width - 116.),
+            col(
+                head,
+                if r.width() > 465. { 150. } else { 102. },
+                r.width() - add_width - if r.width() > 465. { 170. } else { 116. },
+            ),
             rows.len(),
             hosts.len(),
         );
         if rows.is_empty() {
-            let empty = Rect::from_min_max(header.min, r.max - vec2(0., 8.));
+            let empty = Rect::from_min_max(header.min, bounds.max - vec2(padding, 8.));
+            if empty.height() > 310. && empty.width() > 420. {
+                let art = Rect::from_center_size(empty.center() - vec2(0., 130.), vec2(225., 85.));
+                landscape(&p, art, "mars");
+            }
             return self.empty_state(ui, empty, hosts.is_empty()).or(action);
         }
         if search.width() > 450.
@@ -1615,6 +1730,22 @@ impl HostsView {
                 stroke(MUTED),
             ));
         }
+        let foot_h = if short { 54. } else { 76. };
+        let foot = band(
+            r,
+            r.height() - foot_h - if short { 8. } else { 26. },
+            foot_h,
+        )
+        .expand2(vec2(6., 0.));
+        let shelf = Rect::from_min_max(
+            header.min - vec2(6., 0.),
+            if inspect {
+                r.max + vec2(6., -16.)
+            } else {
+                foot.right_top() - vec2(0., if short { 8. } else { 16. })
+            },
+        );
+        let plate = band(shelf, 0., header.height());
         for (cell, title) in columns(header, viewport).into_iter().zip([
             "Alias",
             "Address",
@@ -1623,20 +1754,10 @@ impl HostsView {
             "Group",
             "Last used",
         ]) {
-            text(&p, cell, title, FontId::proportional(14.), MUTED);
+            text(&p, cell, title, FontId::monospace(12.), MUTED);
         }
         p.hline(header.x_range(), header.bottom(), (1., BORDER));
-        let foot_h = if short { 54. } else { 76. };
-        let foot = band(
-            r,
-            r.height() - foot_h - if short { 8. } else { 26. },
-            foot_h,
-        )
-        .expand2(vec2(6., 0.));
-        let area = Rect::from_min_max(
-            pos2(r.left() - 6., header.bottom()),
-            pos2(r.right() + 6., foot.top() - 8.),
-        );
+        let area = Rect::from_min_max(plate.left_bottom(), shelf.max);
         // At the minimum window height, keep two complete choices visible.
         let row_height = (area.height() / 2.).clamp(42., ROW);
         let mut current = rows
@@ -1726,7 +1847,11 @@ impl HostsView {
             self.offset = result.state.offset.y;
         }
         self.last_index = Some(current);
-        footer(ui, foot, rows[current], self.split_target.as_deref()).or(action)
+        if inspect {
+            inspector(ui, card, rows[current]).or(action)
+        } else {
+            footer(ui, foot, rows[current]).or(action)
+        }
     }
 }
 
@@ -2150,7 +2275,7 @@ mod tests {
     }
 
     #[test]
-    fn actual_clicks_select_star_and_split_independently() {
+    fn actual_clicks_select_and_star_without_workspace_controls() {
         let rows = [host("first", "Lab", None), host("second", "Lab", None)];
         let mut screen = Screen::default();
         screen.frame(1440., &rows, vec![]);
@@ -2163,67 +2288,11 @@ mod tests {
             Some(HostAction::ToggleStar("first".into()))
         );
         assert_eq!(screen.view.selected(), Some("second"));
-        assert_eq!(screen.click(&rows, screen.point("Split right")), None);
-        screen.view.set_split_target(Some("first".into()));
-        screen.frame(1440., &rows, vec![]);
+        assert!(!screen.has("Split right") && !screen.has("Split below"));
         assert_eq!(
-            screen.click(&rows, screen.point("Split right")),
-            Some(HostAction::SplitRight("second".into()))
+            screen.click(&rows, screen.point("Connect")),
+            Some(HostAction::Connect("second".into()))
         );
-    }
-
-    #[test]
-    fn drags_carry_the_host_id_and_identify_their_source() {
-        let rows = [host("first", "Lab", None), host("second", "Lab", None)];
-        for sidebar in [false, true] {
-            let mut s = Screen::default();
-            s.frame(1440., &rows, vec![]);
-            if sidebar {
-                let expand = pos2(26., s.point("Lab").y);
-                s.click(&rows, expand);
-                s.frame(1440., &rows, vec![]);
-            }
-            let pos = s.point("second");
-            assert_eq!(pos.x < 264., sidebar);
-            assert_eq!(s.mouse(&rows, pos, true), None);
-            assert_eq!(
-                s.frame(
-                    1440.,
-                    &rows,
-                    vec![egui::Event::PointerMoved(pos + vec2(65., 12.))]
-                ),
-                None
-            );
-            let payload = egui::DragAndDrop::payload::<HostDrag>(&s.ctx);
-            let origin = if sidebar {
-                HostDragOrigin::Tree
-            } else {
-                HostDragOrigin::Table
-            };
-            assert_eq!(payload.as_deref(), Some(&HostDrag("second".into(), origin)));
-            let viewport = s.ctx.content_rect();
-            for ptr in [
-                viewport.right_center(),
-                viewport.right_bottom(),
-                viewport.left_bottom(),
-            ] {
-                s.frame(1440., &rows, vec![egui::Event::PointerMoved(ptr)]);
-                let badge = s
-                    .paint
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        egui::Shape::Rect(r)
-                            if r.fill == SELECTED && r.rect.size() == vec2(178., 34.) =>
-                        {
-                            Some(r.rect)
-                        }
-                        _ => None,
-                    })
-                    .expect("drag label");
-                assert!(viewport.contains_rect(badge), "{badge:?} at {ptr:?}");
-                assert!(!badge.contains(ptr));
-            }
-        }
     }
 
     #[test]
@@ -2384,15 +2453,14 @@ mod tests {
                 side_width: Some(drawer),
                 ..Default::default()
             };
-            s.view.set_split_target(Some("stage".into()));
             s.frame(window, &rows, vec![]);
             assert!(s.has("Alias"));
             assert!(!s.has("Port"), "do not show a clipped port");
             let edit = s.point("Edit");
-            let split = s.point("Split");
+            assert!(!s.has("Split"));
             let connect = s.point("Connect");
             assert!(connect.x > drawer + 40.);
-            assert!(connect.x < split.x && split.x < edit.x && edit.x < window);
+            assert!(connect.x < edit.x && edit.x < window);
             assert_eq!(
                 s.click(&rows, connect),
                 Some(HostAction::Connect(rows[0].id.clone()))
@@ -2400,12 +2468,6 @@ mod tests {
             assert_eq!(
                 s.click(&rows, edit),
                 Some(HostAction::Edit(rows[0].id.clone()))
-            );
-            assert_eq!(s.click(&rows, split), None);
-            s.frame(window, &rows, vec![]);
-            assert_eq!(
-                s.click(&rows, s.point("Split below")),
-                Some(HostAction::SplitBelow(rows[0].id.clone()))
             );
         }
     }
@@ -2468,5 +2530,34 @@ mod tests {
                 .any(|(label, p)| p.x < 264. && label.starts_with("db-"))
         );
         assert!(s.shapes < 800);
+    }
+    #[test]
+    fn expanded_group_children_have_a_stable_inset_and_count_at_all_widths() {
+        let rows: Vec<_> = (0..128)
+            .map(|i| host(&format!("db-{i}"), "Production", None))
+            .collect();
+        for (window, drawer) in [(590., 220.), (900., 220.), (1440., 264.)] {
+            let mut s = Screen {
+                side_width: Some(drawer),
+                height: Some(640.),
+                ..Default::default()
+            };
+            s.frame(window, &rows, vec![]);
+            let name = s.point("Production");
+            let count = s.point("128");
+            s.click(&rows, pos2(26., name.y));
+            for x in [46., drawer - 29., 55., drawer - 5., 28.] {
+                s.frame(
+                    window,
+                    &rows,
+                    vec![egui::Event::PointerMoved(pos2(x, name.y))],
+                );
+                assert_eq!(s.point("128"), count);
+                assert_eq!(s.point("Production"), name);
+                let child = s.point("db-0");
+                assert!(child.x > 90. && child.x < drawer && child.y > name.y);
+                assert_eq!(s.point("db-1").x, child.x);
+            }
+        }
     }
 }

@@ -24,7 +24,7 @@ use eframe::egui::{self, Color32, Event, Key, Modifiers, Rect, Ui, vec2};
 
 const CELL_W: f32 = 9.;
 const CELL_H: f32 = 19.;
-const HISTORY: usize = 5000;
+const HISTORY: usize = 10_000;
 
 struct Size(usize, usize);
 
@@ -69,6 +69,8 @@ pub struct Terminal {
     parser: Processor,
     replies: Receiver<TermEvent>,
     alt_text: bool,
+    wheel_remainder: f32,
+    edge: Option<(i32, f64, f32)>,
 }
 
 impl Terminal {
@@ -85,6 +87,8 @@ impl Terminal {
             parser: Processor::new(),
             replies: rx,
             alt_text: false,
+            edge: None,
+            wheel_remainder: 0.,
         }
     }
 
@@ -160,51 +164,166 @@ impl Terminal {
             && self.parser.sync_timeout().sync_timeout().is_none()
     }
 
+    /// Positive offsets are measured above the live tail. Alacritty owns and
+    /// advances this offset with incoming lines, independently in each pane.
+    pub fn history_position(&self) -> (usize, usize) {
+        let grid = self.term.grid();
+        (grid.display_offset(), grid.history_size())
+    }
+
     pub fn scroll(&mut self, lines: i32) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
         let n = HISTORY as i32;
         self.term.scroll_display(Scroll::Delta(lines.clamp(-n, n)));
     }
 
-    /// Local drag, inclusive in both directions. Never generate PTY input.
-    pub fn select(&mut self, rect: Rect, start: egui::Pos2, end: egui::Pos2) {
-        let grid = self.term.grid();
-        let to_point = |pos: egui::Pos2| {
-            let p = pos - rect.min;
-            let col = ((p.x / CELL_W) as usize).min(grid.columns() - 1);
-            let row = ((p.y / CELL_H) as usize).min(grid.screen_lines() - 1);
-            let mut pt = viewport_to_point(grid.display_offset(), Point::new(row, Column(col)));
-            if col > 0 && grid[pt].flags.contains(Flags::WIDE_CHAR_SPACER) {
-                pt.column -= 1;
-            }
-            pt
+    pub fn page(&mut self, up: bool) {
+        let amount = self.term.screen_lines().saturating_sub(1).max(1) as i32;
+        self.wheel_remainder = 0.;
+        self.scroll(if up { amount } else { -amount });
+    }
+
+    pub fn go_live(&mut self) {
+        self.wheel_remainder = 0.;
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// Use raw units exactly once: smooth_scroll_delta artificially spreads a
+    /// single notch across frames, dropping trackpad fractions during rounding.
+    pub fn wheel(&mut self, unit: egui::MouseWheelUnit, delta: f32, shift: bool) {
+        if !self.can_select(shift)
+            || self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !delta.is_finite()
+            || delta == 0.
+        {
+            return;
+        }
+        let scale = match unit {
+            egui::MouseWheelUnit::Point => 1. / 8.,
+            egui::MouseWheelUnit::Line => 6.,
+            egui::MouseWheelUnit::Page => self.term.screen_lines().saturating_sub(1).max(1) as f32,
         };
-        let (a, b) = (to_point(start), to_point(end));
-        let mut selection = Selection::new(SelectionType::Simple, a.min(b), Side::Left);
-        selection.update(a.max(b), Side::Right);
-        self.term.selection = Some(selection);
+        if delta.signum() != self.wheel_remainder.signum() {
+            self.wheel_remainder = 0.;
+        }
+        let lines = (delta * scale + self.wheel_remainder).clamp(-(HISTORY as f32), HISTORY as f32);
+        self.wheel_remainder = lines.fract();
+        if lines.abs() >= 1. {
+            self.scroll(lines as i32);
+        }
+    }
+
+    pub fn can_select(&self, shift: bool) -> bool {
+        shift || !self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    fn grid_point(&self, rect: Rect, pos: egui::Pos2) -> Point {
+        let grid = self.term.grid();
+        let p = pos - rect.min;
+        let col = ((p.x / CELL_W) as usize).min(grid.columns() - 1);
+        let row = ((p.y / CELL_H) as usize).min(grid.screen_lines() - 1);
+        let mut pt = viewport_to_point(grid.display_offset(), Point::new(row, Column(col)));
+        if col > 0 && grid[pt].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            pt.column -= 1;
+        }
+        pt
+    }
+
+    /// Keep the *ordered press anchor* in Alacritty. Its selection rotates
+    /// with the grid, unlike a screen coordinate or a cached line index.
+    pub fn select(&mut self, rect: Rect, start: egui::Pos2, end: egui::Pos2) {
+        self.term.selection = Some(Selection::new(
+            SelectionType::Simple,
+            self.grid_point(rect, start),
+            Side::Left,
+        ));
+        self.extend_selection(rect, end);
+    }
+
+    pub fn extend_selection(&mut self, rect: Rect, end: egui::Pos2) {
+        let point = self.grid_point(rect, end);
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(point, Side::Right);
+            selection.include_all();
+        }
+    }
+
+    pub fn stop_drag(&mut self) {
+        self.edge = None;
+    }
+
+    /// Return true only while a stationary pointer needs a fresh frame.
+    /// No background timer survives a release, focus loss or a history limit.
+    pub fn edge_scroll(&mut self, rect: Rect, y: f32, now: f64) -> bool {
+        let zone = 10_f32.min(rect.height() * 0.22);
+        let top = rect.top() + zone - y;
+        let bottom = y - rect.bottom() + zone;
+        let (offset, total) = self.history_position();
+        let sign = if top > 0. && offset < total {
+            1
+        } else if bottom > 0. && offset > 0 {
+            -1
+        } else {
+            self.stop_drag();
+            return false;
+        };
+        let speed = 12. + top.max(bottom).min(64.) * 1.25;
+        let mut pending = 0.;
+        if let Some((direction, at, fraction)) = self.edge
+            && direction == sign
+        {
+            pending = fraction + (now - at).clamp(0., 0.08) as f32 * speed;
+        }
+        if pending >= 1. {
+            self.scroll(sign * pending as i32);
+        }
+        self.edge = Some((sign, now, pending.fract()));
+        true
     }
 
     pub fn clear_selection(&mut self) {
+        self.stop_drag();
         self.term.selection = None;
     }
 
-    /// Copy only visible, confirmed cells. Skip soft line breaks, padding,
-    /// hidden text and the second half of a wide glyph.
+    /// A selection may span *more* than the viewport. Copy no unselected
+    /// history; if the oldest selected line expired, never substitute new text.
     pub fn copy_text(&self) -> String {
+        use alacritty_terminal::index::Line;
         let mut out = String::new();
         let mut line = String::new();
         let grid = self.term.grid();
-        let selected = self
-            .term
-            .selection
-            .as_ref()
-            .and_then(|sel| sel.to_range(&self.term));
-        for entry in grid.display_iter() {
-            if selected.is_some_and(|s| !s.contains(entry.point)) {
-                continue;
-            }
-            let flags = entry.flags;
-            if !flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        let (start, end) = if let Some(sel) = self.term.selection.as_ref() {
+            let Some(range) = sel.to_range(&self.term) else {
+                return out;
+            };
+            (range.start, range.end)
+        } else {
+            let first = -(grid.display_offset() as i32);
+            (
+                Point::new(Line(first), Column(0)),
+                Point::new(
+                    Line(first + grid.screen_lines() as i32 - 1),
+                    grid.last_column(),
+                ),
+            )
+        };
+        for y in start.line.0..=end.line.0 {
+            let row = Line(y);
+            let first = if row == start.line { start.column.0 } else { 0 };
+            let last = if row == end.line {
+                end.column
+            } else {
+                grid.last_column()
+            };
+            for x in first..=last.0 {
+                let entry = &grid[row][Column(x)];
+                let flags = entry.flags;
+                if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
                 if flags.contains(Flags::HIDDEN) {
                     line.push(' ');
                 } else {
@@ -212,22 +331,17 @@ impl Terminal {
                     line.extend(entry.zerowidth().unwrap_or(&[]));
                 }
             }
-            if entry.point.column == grid.last_column() {
-                if flags.contains(Flags::WRAPLINE) {
-                    out.push_str(&line);
-                } else {
-                    out.push_str(line.trim_end_matches(' '));
+            if last == grid.last_column() && grid[row][last].flags.contains(Flags::WRAPLINE)
+                || row == end.line && last < grid[row].line_length()
+            {
+                out.push_str(&line);
+            } else {
+                out.push_str(line.trim_end_matches(' '));
+                if row != end.line {
                     out.push('\n');
                 }
-                line.clear();
             }
-        }
-        // A partial final row may end inside the text. In that case even
-        // spaces at the selection boundary are content, not grid padding.
-        if selected.is_some_and(|s| s.end.column < grid[s.end.line].line_length()) {
-            out.push_str(&line);
-        } else {
-            out.push_str(line.trim_end_matches(' '));
+            line.clear();
         }
         out.truncate(out.trim_end_matches('\n').len());
         out
@@ -264,6 +378,37 @@ impl Terminal {
     pub fn on_input(&mut self, evt: &Event) -> Option<Vec<u8>> {
         let mode = *self.term.mode();
         let alt_text = std::mem::take(&mut self.alt_text);
+        if let Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = evt
+            && !mode.contains(TermMode::ALT_SCREEN)
+            && (*modifiers == Modifiers::SHIFT
+                || (modifiers.is_none() && self.history_position().0 > 0))
+        {
+            match key {
+                Key::PageUp | Key::PageDown => {
+                    self.page(*key == Key::PageUp);
+                    return None;
+                }
+                Key::Home => {
+                    self.wheel_remainder = 0.;
+                    self.term.scroll_display(Scroll::Top);
+                    return None;
+                }
+                Key::End => {
+                    self.go_live();
+                    return None;
+                }
+                Key::Escape if modifiers.is_none() => {
+                    self.go_live();
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let bytes = match evt {
             Event::Text(s) | Event::Ime(egui::ImeEvent::Commit(s)) => {
                 if s.is_empty() || s.chars().any(char::is_control) {
@@ -304,8 +449,9 @@ impl Terminal {
 
     fn resume_input(&mut self) {
         self.clear_selection();
+        self.wheel_remainder = 0.;
         if self.term.grid().display_offset() != 0 {
-            self.term.scroll_display(Scroll::Bottom);
+            self.go_live();
         }
     }
 
@@ -321,6 +467,9 @@ impl Terminal {
         painter.rect_filled(rect, 0., background);
         let cursor = view.cursor;
         let cursor_color = palette(colors, NamedColor::Cursor as usize);
+        // Layout repeated glyphs once per frame. Never cache terminal strings
+        // across frames or share the cache between panes.
+        let mut glyphs = std::collections::HashMap::new();
         for entry in view.display_iter {
             let Some(point) = point_to_viewport(view.display_offset, entry.point) else {
                 continue;
@@ -345,7 +494,7 @@ impl Terminal {
                 fg = fg.lerp_to_gamma(bg, 0.42);
             }
             if view.selection.is_some_and(|s| s.contains(entry.point)) {
-                bg = Color32::from_rgb(0x50, 0x3E, 0x30);
+                bg = Color32::from_rgb(0x3F, 0x56, 0x38);
                 fg = Color32::WHITE;
             }
             let shape = if view.display_offset == 0
@@ -365,18 +514,26 @@ impl Terminal {
             }
             if !flags.intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER) {
                 if (entry.c != ' ' || entry.zerowidth().is_some()) && !entry.c.is_control() {
-                    let mut text = entry.c.to_string();
-                    text.extend(entry.zerowidth().unwrap_or(&[]));
-                    let galley = if flags.contains(Flags::ITALIC) {
-                        let mut job = egui::text::LayoutJob::simple_singleline(
-                            text,
-                            egui::FontId::monospace(15.),
-                            fg,
-                        );
-                        job.sections[0].format.italics = true;
-                        painter.layout_job(job)
+                    let italic = flags.contains(Flags::ITALIC);
+                    let shape = || {
+                        let mut text = entry.c.to_string();
+                        text.extend(entry.zerowidth().unwrap_or(&[]));
+                        let font = egui::FontId::monospace(15.);
+                        if italic {
+                            let mut job = egui::text::LayoutJob::simple_singleline(text, font, fg);
+                            job.sections[0].format.italics = true;
+                            painter.layout_job(job)
+                        } else {
+                            painter.layout_no_wrap(text, font, fg)
+                        }
+                    };
+                    let galley = if entry.zerowidth().is_some() || glyphs.len() >= 1024 {
+                        shape()
                     } else {
-                        painter.layout_no_wrap(text, egui::FontId::monospace(15.), fg)
+                        glyphs
+                            .entry((entry.c, fg, italic))
+                            .or_insert_with(shape)
+                            .clone()
                     };
                     let pos = area.center() - galley.size() * 0.5;
                     if flags.contains(Flags::BOLD) {
@@ -504,14 +661,14 @@ fn cell_rect(rect: Rect, row: usize, col: usize, width: usize) -> Rect {
 
 fn palette(colors: &Colors, i: usize) -> Color32 {
     const ANSI: [[u8; 3]; 16] = [
-        [20, 25, 33],
+        [28, 33, 30],
         [240, 116, 132],
-        [126, 214, 155],
+        [180, 218, 147],
         [239, 195, 118],
-        [109, 167, 248],
+        [134, 181, 219],
         [197, 148, 235],
         [103, 202, 215],
-        [191, 202, 216],
+        [220, 222, 209],
         [101, 116, 134],
         [255, 144, 157],
         [156, 232, 185],
@@ -751,5 +908,129 @@ mod tests {
         assert!(!frame.shapes.is_empty());
         assert_eq!(t.copy_text(), "$");
         assert_eq!(t.cursor(), (0, 2));
+    }
+    fn history() -> Terminal {
+        let mut t = Terminal::new(12, 4);
+        for n in 0..60 {
+            t.feed(format!("line {n:02}\r\n").as_bytes());
+        }
+        t
+    }
+
+    #[test]
+    fn read_scrollback_locally_stays_pinned_and_resumes() {
+        let mut t = history();
+        assert_eq!(t.on_input(&key(Key::PageUp, Modifiers::SHIFT)), None);
+        let pinned = t.copy_text();
+        assert_eq!(t.history_position(), (3, 57));
+        t.feed(b"next\r\nnext\r\n");
+        assert_eq!(t.copy_text(), pinned);
+        assert_eq!(t.history_position(), (5, 59));
+        assert_eq!(t.on_input(&key(Key::Home, Modifiers::SHIFT)), None);
+        assert!(t.copy_text().starts_with("line 00\n"));
+        assert_eq!(t.on_input(&key(Key::End, Modifiers::NONE)), None);
+        assert!(t.is_live());
+        assert_eq!(
+            t.on_input(&key(Key::Home, Modifiers::NONE)),
+            Some(b"\x1b[H".to_vec())
+        );
+        t.scroll(8);
+        assert_eq!(t.on_input(&key(Key::Escape, Modifiers::NONE)), None);
+        assert!(t.is_live());
+        t.scroll(7);
+        assert_eq!(t.paste("ok").unwrap(), b"ok");
+        assert!(t.is_live());
+    }
+
+    #[test]
+    fn scrollback_fractional_motion_fast_notches_and_alternate_screen() {
+        use egui::MouseWheelUnit::{Line, Point};
+        let mut t = history();
+        for _ in 0..7 {
+            t.wheel(Point, 1., false);
+        }
+        assert_eq!(t.history_position().0, 0);
+        t.wheel(Point, 1., false);
+        assert_eq!(t.history_position().0, 1);
+        t.wheel(Line, 2., false);
+        assert_eq!(t.history_position().0, 13);
+        let pinned = t.copy_text();
+        t.feed(b"\x1b[?1049h\x1b[?1000h\x1b[Halternate");
+        t.wheel(Line, 1., false);
+        assert_eq!(
+            t.on_input(&key(Key::PageUp, Modifiers::SHIFT)),
+            Some(b"\x1b[5;2~".to_vec())
+        );
+        assert_eq!(t.history_position(), (0, 0));
+        assert!(!t.can_select(false));
+        assert!(t.can_select(true));
+        t.feed(b"\x1b[?1049l");
+        t.wheel(Line, 3., false);
+        assert_eq!(t.copy_text(), pinned);
+        t.wheel(Line, 1., true);
+        assert_eq!(t.history_position().0, 19);
+    }
+
+    #[test]
+    fn drag_across_history_preserves_original_anchor_on_output_and_reversal() {
+        let mut t = history();
+        let r = Rect::from_min_size(egui::Pos2::ZERO, vec2(108., 76.));
+        let at = |row, col| cell_rect(r, row, col, 1).center();
+        t.scroll(10);
+        t.select(r, at(2, 6), at(0, 0));
+        t.feed(b"more\r\n");
+        t.scroll(8);
+        t.extend_selection(r, at(0, 0));
+        let expected = (39..=49)
+            .map(|i| format!("line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(t.copy_text(), expected);
+        t.scroll(-14);
+        t.extend_selection(r, at(3, 6));
+        assert!(t.copy_text().starts_with("9\nline 50\n"));
+        assert!(t.copy_text().ends_with("line 56"));
+        t.scroll(50);
+        assert!(t.copy_text().ends_with("line 56"));
+    }
+
+    #[test]
+    fn beyond_viewport_keeps_soft_wrap_and_redacts_hidden_cells() {
+        let mut t = Terminal::new(6, 2);
+        t.feed(b"\x1b[31mabc   def\x1b[0m\r\n\x1b[8mhide\x1b[0m!\r\nlast");
+        let r = Rect::from_min_size(egui::Pos2::ZERO, vec2(54., 38.));
+        let at = |row, col| cell_rect(r, row, col, 1).center();
+        t.select(r, at(1, 3), at(0, 0));
+        t.scroll(50);
+        t.extend_selection(r, at(0, 0));
+        assert_eq!(t.copy_text(), "abc   def\n    !\nlast");
+    }
+
+    #[test]
+    fn edge_ticks_only_while_active_then_stop_without_catch_up() {
+        let mut t = history();
+        let r = Rect::from_min_size(egui::Pos2::ZERO, vec2(108., 76.));
+        assert!(t.edge_scroll(r, 1., 1.));
+        assert!(t.edge_scroll(r, 1., 1.1));
+        let offset = t.history_position().0;
+        assert!(offset > 0);
+        assert!(!t.edge_scroll(r, 38., 1.2));
+        t.stop_drag();
+        t.edge_scroll(r, 1., 10.);
+        assert_eq!(t.history_position().0, offset);
+        t.edge_scroll(r, 90., 10.1);
+        t.edge_scroll(r, 90., 10.2);
+        assert!(t.history_position().0 < offset);
+    }
+
+    #[test]
+    fn long_burst_eviction_never_copies_unselected_rows() {
+        let mut t = history();
+        let r = Rect::from_min_size(egui::Pos2::ZERO, vec2(108., 76.));
+        t.select(r, r.min, r.max);
+        t.scroll(4);
+        t.feed(&b"burst\r\n".repeat(HISTORY + 30));
+        assert_eq!(t.history_position(), (HISTORY, HISTORY));
+        assert!(t.copy_text().is_empty());
     }
 }

@@ -16,3 +16,6 @@ fi
 install -Dm755 "$binary" "$root/bin/mars-ssh"
 install -Dm644 "$here/$app.desktop" "$root/share/applications/$app.desktop"
 install -Dm644 "$here/$app.svg" "$root/share/icons/hicolor/scalable/apps/$app.svg"
+for license in "$here"/../assets/fonts/*-OFL.txt; do
+    install -Dm644 "$license" "$root/share/licenses/mars-ssh/$(basename "$license")"
+done

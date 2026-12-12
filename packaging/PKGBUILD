@@ -1,10 +1,10 @@
 # Local source-tree package. Run makepkg -si from packaging/ in the unpacked project.
 pkgname=mars-ssh
-pkgver=0.2.6
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Native OpenSSH client with split terminal panes'
 arch=('x86_64')
-depends=('bash' 'glibc' 'gcc-libs' 'openssh' 'libsecret' 'libglvnd' 'wayland'
+depends=('bash' 'fontconfig' 'glibc' 'gcc-libs' 'openssh' 'libsecret' 'libglvnd' 'wayland'
          'libx11' 'libxcb' 'libxext' 'libxfixes' 'libxi' 'libxcursor'
          'libxrandr' 'libxkbcommon' 'libxkbcommon-x11')
 makedepends=('cargo' 'pkgconf' 'desktop-file-utils')

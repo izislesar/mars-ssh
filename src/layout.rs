@@ -1,18 +1,22 @@
 //! Split panes and the shared window palette. Sessions live outside the tree.
 use eframe::egui::{self, Color32, Rect, Ui, emath::GuiRounding};
 
-pub const BG: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
-pub const PANEL: Color32 = Color32::from_rgb(0x1C, 0x21, 0x29);
-pub const BORDER: Color32 = Color32::from_rgb(0x33, 0x3B, 0x47);
-pub const TEXT: Color32 = Color32::from_rgb(0xEF, 0xF3, 0xF9);
-pub const MUTED: Color32 = Color32::from_rgb(0xAD, 0xBA, 0xCC);
-pub const ACCENT: Color32 = Color32::from_rgb(0xA6, 0xCB, 0xFA);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(0x10, 0x19, 0x23);
-pub const CONNECTED: Color32 = Color32::from_rgb(0x86, 0xD8, 0xB3);
-pub const HOVER: Color32 = Color32::from_rgb(0x24, 0x2C, 0x37);
-pub const SELECTED: Color32 = Color32::from_rgb(0x2B, 0x3B, 0x50);
-pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0xAB, 0xA4);
-pub const STARRED: Color32 = Color32::from_rgb(0xF4, 0xBB, 0x86);
+/// Recesses between panes, library surface, raised headers and pinned controls.
+pub const WELL: Color32 = Color32::from_rgb(0x08, 0x0A, 0x09);
+pub const SURFACE: Color32 = Color32::from_rgb(0x15, 0x19, 0x17);
+pub const RAISED: Color32 = Color32::from_rgb(0x22, 0x29, 0x25);
+pub const BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x10);
+pub const PANEL: Color32 = Color32::from_rgb(0x19, 0x1E, 0x1B);
+pub const BORDER: Color32 = Color32::from_rgb(0x38, 0x40, 0x38);
+pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xEC, 0xE1);
+pub const MUTED: Color32 = Color32::from_rgb(0xA2, 0xAC, 0x9F);
+pub const ACCENT: Color32 = Color32::from_rgb(0xC1, 0xE9, 0x93);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x14, 0x21, 0x11);
+pub const CONNECTED: Color32 = Color32::from_rgb(0xA7, 0xE8, 0xBA);
+pub const HOVER: Color32 = Color32::from_rgb(0x26, 0x2F, 0x27);
+pub const SELECTED: Color32 = Color32::from_rgb(0x2C, 0x3C, 0x28);
+pub const ERROR: Color32 = Color32::from_rgb(0xFA, 0x9F, 0x93);
+pub const STARRED: Color32 = Color32::from_rgb(0xE8, 0xBB, 0x7E);
 pub const WARN: Color32 = ACCENT;
 
 pub fn apply_theme(ctx: &egui::Context) {
@@ -21,7 +25,14 @@ pub fn apply_theme(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(8., 6.);
         style.spacing.button_padding = egui::vec2(9., 5.);
         style.spacing.interact_size.y = 28.;
+        for key in [egui::TextStyle::Button, egui::TextStyle::Body] {
+            style
+                .text_styles
+                .insert(key, egui::FontId::proportional(14.5));
+        }
         let v = &mut style.visuals;
+        v.window_corner_radius = 3.into();
+        v.menu_corner_radius = 3.into();
         v.panel_fill = BG;
         v.window_fill = PANEL;
         v.window_stroke = egui::Stroke::new(1_f32, BORDER);
@@ -39,7 +50,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         w.noninteractive.bg_stroke.color = BORDER;
         w.noninteractive.bg_fill = PANEL;
         for (widget, fill, ink) in [
-            (&mut w.inactive, PANEL, TEXT),
+            (&mut w.inactive, RAISED, TEXT),
             (&mut w.hovered, HOVER, TEXT),
             (&mut w.active, v.selection.bg_fill, ACCENT),
             (&mut w.open, v.selection.bg_fill, ACCENT),
@@ -47,7 +58,7 @@ pub fn apply_theme(ctx: &egui::Context) {
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;
             widget.fg_stroke.color = ink;
-            widget.corner_radius = 6.into();
+            widget.corner_radius = 2.into();
             widget.expansion = 0.;
         }
         w.inactive.bg_stroke = egui::Stroke::NONE;

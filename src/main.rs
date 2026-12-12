@@ -50,7 +50,7 @@ fn main() -> eframe::Result<()> {
         },
         Box::new(move |cc| {
             layout::apply_theme(&cc.egui_ctx);
-            shell::load_fonts(&cc.egui_ctx);
+            typography::load(&cc.egui_ctx);
             let demo_hosts = args.iter().any(|arg| arg == "--demo-hosts");
             let mut app = if demo_hosts {
                 Mars::demo_hosts()
@@ -73,6 +73,8 @@ mod shell;
 use shell::{Action, Mars, Screen};
 mod hosts_view;
 mod motion;
+mod picker;
+mod typography;
 
 #[derive(Clone, Copy)]
 struct PaneView {
@@ -209,9 +211,9 @@ impl Pane {
             self.focus_draft = true;
         }
     }
-    fn draft_footer(&mut self, ui: &mut Ui, rect: Rect, view: PaneView) {
+    fn draft_footer(&mut self, ui: &mut Ui, rect: Rect, view: PaneView, actions: &mut Vec<Action>) {
         let PaneView { id, active, .. } = view;
-        ui.painter().rect_filled(rect, 4.0, PANEL);
+        ui.painter().rect_filled(rect, 0., layout::SURFACE);
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt(("draft", id))
@@ -220,12 +222,38 @@ impl Pane {
                 ui.set_clip_rect(rect);
                 ui.horizontal_centered(|ui| {
                     if !self.drafting {
-                        ui.label(
-                            RichText::new(if rect.width()>=225. {"LOCAL DRAFT   ·   Click Draft"} else {"LOCAL DRAFT"})
-                                .monospace()
-                                .size(10.0)
-                                .color(SOFT),
-                        );
+                        let (offset,total)=self.terminal.history_position();
+                        let reading=offset>0;
+                        let width=rect.width();
+                        let label=if reading {
+                            format!("SCROLLBACK  +{offset} / {total}")
+                        } else {
+                            format!("{total} lines")
+                        };
+                        let button=if width<275. && reading { "Live" } else if reading { "Back to live" } else {"Scrollback"};
+                        let can_jump=total>0;
+                        let click=ui.add_enabled(can_jump,egui::Button::new(
+                            RichText::new(button).monospace().size(13.).color(if reading{MINT}else{INK}))
+                            .min_size(vec2(82.,22.)).frame(false))
+                            .on_hover_text("Shift+PageUp / PageDown   ·   Shift+Home / End   ·   Esc to resume");
+                        if click.clicked(){
+                            actions.push(Action::Activate(id));
+                            if reading { self.terminal.go_live(); } else {self.terminal.page(true);}
+                            self.focus_terminal=true;
+                            self.skip_raw_input=true;
+                            ui.ctx().request_repaint();
+                        }
+                        if width>365. || (!reading && width>255.) {
+                            ui.separator();
+                            ui.label(RichText::new(label).monospace().size(12.).color(if reading{MINT}else{SOFT}));
+                        } else if reading && width>135. {
+                            ui.label(RichText::new(format!("+{offset}")).monospace().size(12.).color(MINT));
+                        }
+                        if width>630. {
+                            ui.with_layout(UiLayout::right_to_left(Align::Center),|ui|{
+                                ui.label(RichText::new(if reading {"PgUp / PgDn   ·   Esc to resume"}else{"Shift + PgUp   ·   History"}).monospace().size(12.).color(SOFT));
+                            });
+                        }
                         return;
                     }
                     ui.label(RichText::new("LOCAL").monospace().size(10.0).color(MINT));
@@ -492,7 +520,7 @@ impl Pane {
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
         let frame = egui::Frame::popup(&ctx.style())
             .inner_margin(20)
-            .corner_radius(6);
+            .corner_radius(2);
         let dialog = egui::Modal::new(egui::Id::new(("ssh-auth-modal", id))).frame(frame);
         dialog.show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 70.).clamp(100., 430.);
@@ -505,7 +533,7 @@ impl Pane {
                 PromptKind::HostKey => "Verify server key",
                 PromptKind::Confirm => "Confirm SSH request",
             };
-            ui.heading(RichText::new(heading).size(21.));
+            ui.heading(RichText::new(heading).font(typography::title(ui.ctx(), 21.)));
             ui.label(RichText::new(&self.title).monospace().size(15.).color(MINT));
             egui::ScrollArea::vertical()
                 .max_height(110.)
@@ -690,17 +718,28 @@ impl Pane {
             return;
         }
         let ctx = ui.ctx().clone();
-        ui.painter().rect_filled(rect, 7.0, TERM);
+        ui.painter().rect_filled(rect, 0., TERM);
         let header = Rect::from_min_max(
             rect.min,
             pos2(rect.max.x, (rect.min.y + 35.0).min(rect.max.y)),
         );
-        ui.painter().rect_filled(header, 4.0, PANEL);
         let emphasis = motion::highlight(&ctx, ("pane-underline", id), active);
+        ui.painter().rect_filled(
+            header,
+            0,
+            layout::SURFACE.lerp_to_gamma(layout::SELECTED, emphasis * 0.52),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            0,
+            (1., HAZE.lerp_to_gamma(MINT, emphasis * 0.33)),
+            egui::StrokeKind::Inside,
+        );
         if emphasis > 0. {
-            ui.painter().line_segment(
-                [header.left_bottom(), header.right_bottom()],
-                egui::Stroke::new(1.5_f32, MINT.gamma_multiply(0.8 * emphasis)),
+            ui.painter().vline(
+                header.left() + 1.,
+                header.y_range(),
+                (3., MINT.gamma_multiply(emphasis)),
             );
         }
         let header = header.shrink2(vec2(8.0, 2.0));
@@ -724,10 +763,12 @@ impl Pane {
                     let drag_handle = ui
                         .add_sized(
                             [title_size, 24.],
-                            egui::Button::selectable(
-                                active,
-                                RichText::new(&title).font(font).color(INK),
-                            )
+                            egui::Button::new(RichText::new(&title).font(font).color(if active {
+                                MINT
+                            } else {
+                                INK
+                            }))
+                            .frame(false)
                             .sense(Sense::click_and_drag())
                             .truncate(),
                         )
@@ -740,7 +781,7 @@ impl Pane {
                             RichText::new(&self.status)
                                 .color(if self.ready { ONLINE } else { SOFT })
                                 .monospace()
-                                .size(10.),
+                                .size(12.),
                         );
                     }
                     ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
@@ -775,21 +816,6 @@ impl Pane {
                 Sense::click_and_drag(),
             );
             self.terminal_focus_id = Some(response.id);
-            if (response.dragged_by(egui::PointerButton::Primary)
-                || response.drag_stopped_by(egui::PointerButton::Primary))
-                && let (Some(a), Some(b)) = (
-                    ctx.input(|i| i.pointer.press_origin()),
-                    response
-                        .interact_pointer_pos()
-                        .or_else(|| ctx.input(|i| i.pointer.latest_pos())),
-                )
-            {
-                self.terminal.select(content, a, b);
-                if !self.drafting {
-                    response.request_focus();
-                }
-                actions.push(Action::Activate(id));
-            }
             if active && !self.drafting && std::mem::take(&mut self.focus_terminal) {
                 response.request_focus();
             }
@@ -807,11 +833,67 @@ impl Pane {
                     let _ = s.resize(cols, rows);
                 }
             }
-            if response.hovered() {
-                let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
-                if scroll.abs() > 1.0 {
-                    self.terminal.scroll((scroll / 16.0).round() as i32);
+            let primary = egui::PointerButton::Primary;
+            let (focused, shift, held, pointer, start, t) = ctx.input(|i| {
+                (
+                    i.focused,
+                    i.modifiers.shift,
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                    i.pointer.press_origin(),
+                    i.time,
+                )
+            });
+            let selectable = ui.is_enabled() && focused && self.terminal.can_select(shift);
+            let dragging = response.dragged_by(primary) && selectable;
+            // Bind the anchor once, before applying this frame's wheel delta.
+            if dragging
+                && response.drag_started_by(primary)
+                && let Some(p) = start
+            {
+                self.terminal.select(content, p, p);
+                if !self.drafting {
+                    response.request_focus();
                 }
+                actions.push(Action::Activate(id));
+            }
+            if ui.is_enabled()
+                && focused
+                && !self.drafting
+                && (dragging || (response.hovered() && !held))
+            {
+                ctx.input(|i| {
+                    for event in &i.events {
+                        if let egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } = event
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && !modifiers.command
+                        {
+                            self.terminal.wheel(*unit, delta.y, modifiers.shift);
+                        }
+                    }
+                });
+            }
+            if dragging
+                && !self.drafting
+                && let Some(p) = pointer
+            {
+                if self.terminal.edge_scroll(content, p.y, t) {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+                self.terminal.extend_selection(content, p);
+            } else {
+                if response.drag_stopped_by(primary)
+                    && selectable
+                    && let Some(p) = pointer
+                {
+                    self.terminal.extend_selection(content, p);
+                }
+                self.terminal.stop_drag();
             }
             let skip_raw_input = std::mem::take(&mut self.skip_raw_input);
             if active
@@ -855,22 +937,6 @@ impl Pane {
                 };
                 let mut events = events.into_iter().peekable();
                 while let Some(evt) = events.next() {
-                    if let egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } = &evt
-                        && modifiers.shift
-                        && !modifiers.ctrl
-                        && !modifiers.alt
-                        && matches!(key, Key::PageUp | Key::PageDown)
-                    {
-                        let amount = i32::from(self.rows.saturating_sub(1)).max(1);
-                        self.terminal
-                            .scroll(if *key == Key::PageUp { amount } else { -amount });
-                        continue;
-                    }
                     // The Linux backend records modifiers at keydown. A
                     // frame can contain several shortcuts and all releases.
                     // Never infer paste authorization from frame-wide state.
@@ -915,6 +981,46 @@ impl Pane {
                     }
                 }
             }
+            let (offset, history) = self.terminal.history_position();
+            if history > 0 && !self.drafting {
+                let height = content.height();
+                let thumb = (height * f32::from(rows) / (history as f32 + f32::from(rows)))
+                    .clamp(10_f32.min(height), height);
+                let gutter = Rect::from_min_size(content.right_top(), vec2(8., height));
+                let bar = ui
+                    .interact(
+                        gutter,
+                        ui.make_persistent_id(("scrollbar", id)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if (bar.clicked() || bar.dragged_by(primary))
+                    && let Some(pos) = bar.interact_pointer_pos()
+                {
+                    let travel = (height - thumb).max(1.);
+                    let fraction = ((pos.y - content.top() - thumb * 0.5) / travel).clamp(0., 1.);
+                    let target = ((1. - fraction) * history as f32).round() as i32;
+                    self.terminal.scroll(target - offset as i32);
+                    response.request_focus();
+                    actions.push(Action::Activate(id));
+                }
+                let offset = self.terminal.history_position().0;
+                let top = content.top() + (height - thumb) * (1. - offset as f32 / history as f32);
+                if offset > 0 || bar.hovered() || bar.dragged() {
+                    ui.painter().vline(
+                        content.right() + 4.,
+                        top..=top + thumb,
+                        (
+                            if bar.hovered() || bar.dragged() {
+                                5.
+                            } else {
+                                3.
+                            },
+                            MINT,
+                        ),
+                    );
+                }
+            }
             self.terminal.paint(ui, content);
             if let Some(notice) = self.input_notice.clone() {
                 let box_rect =
@@ -946,7 +1052,7 @@ impl Pane {
                     pos2(full_content.left(), content.bottom() + 3.0),
                     full_content.max,
                 );
-                self.draft_footer(ui, footer, view);
+                self.draft_footer(ui, footer, view, actions);
             }
             if self.session.is_none() {
                 let retry = self.reconnect.remaining(now);
@@ -1008,7 +1114,11 @@ impl Pane {
                                 .font(FontId::monospace(11.0))
                                 .color(MINT),
                         );
-                        ui.heading(RichText::new("Start an SSH session").size(25.0).color(INK));
+                        ui.heading(
+                            RichText::new("Start an SSH session")
+                                .font(typography::title(ui.ctx(), 25.))
+                                .color(INK),
+                        );
                         ui.label(
                             RichText::new("Use a hostname, IP address or an OpenSSH alias.")
                                 .color(SOFT),
@@ -1054,7 +1164,9 @@ impl Pane {
                             let connect = ui
                                 .button(RichText::new("Connect").strong().color(MINT))
                                 .clicked()
-                                || (host.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                                || (ui.is_enabled()
+                                    && host.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter)));
                             if connect {
                                 self.connect(&ctx);
                                 if self.session.is_some() {
