@@ -3,6 +3,7 @@ use eframe::egui::{
     UiBuilder, Vec2, pos2, vec2,
 };
 use mars_ssh::{
+    askpass::{self, PromptKind},
     echo::Draft,
     layout::{self, Axis, Layout, PaneId},
     profiles::{AuthMethod, Profile},
@@ -11,6 +12,7 @@ use mars_ssh::{
     terminal::Terminal,
 };
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 const INK: Color32 = Color32::from_rgb(0xF3, 0xED, 0xE3);
 const SOFT: Color32 = Color32::from_rgb(0xBE, 0xB6, 0xA9);
@@ -21,6 +23,9 @@ const TERM: Color32 = Color32::from_rgb(0x17, 0x17, 0x16);
 const ONLINE: Color32 = Color32::from_rgb(0x98, 0xBE, 0x88);
 
 fn main() -> eframe::Result<()> {
+    if let Some(ok) = askpass::run_if_requested() {
+        std::process::exit(i32::from(!ok));
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
@@ -79,7 +84,14 @@ struct PaneView {
     now: Instant,
 }
 
+struct AuthForm {
+    prompt: askpass::Prompt,
+    answer: Zeroizing<String>,
+    focus: bool,
+}
+
 struct Pane {
+    authentication: Option<AuthForm>,
     form: Form,
     target: Option<SshTarget>,
     session: Option<Session>,
@@ -107,6 +119,7 @@ struct Pane {
 impl Pane {
     fn new() -> Self {
         Self {
+            authentication: None,
             form: Form::default(),
             target: None,
             session: None,
@@ -265,6 +278,7 @@ impl Pane {
     }
 
     fn reset_terminal(&mut self) {
+        self.authentication = None;
         self.terminal = Terminal::new(self.cols, self.rows);
         self.drop_draft();
         self.ready = false;
@@ -317,6 +331,7 @@ impl Pane {
         }
     }
     fn stop(&mut self) {
+        self.authentication = None;
         self.reconnect.cancel();
         self.session = None;
         self.ready = false;
@@ -325,6 +340,7 @@ impl Pane {
         self.details = None;
     }
     fn terminal_fault(&mut self, e: String, now: Instant) {
+        self.authentication = None;
         self.session = None;
         let password_attempt = self.retrying
             && self
@@ -361,7 +377,16 @@ impl Pane {
                         self.skip_raw_input = true;
                     }
                 }
+                SessionEvent::AuthenticationPrompt(prompt) => {
+                    self.authentication = Some(AuthForm {
+                        prompt,
+                        answer: Zeroizing::new(String::with_capacity(askpass::MAX_ANSWER)),
+                        focus: true,
+                    });
+                    self.status = "SIGN-IN REQUIRED".into();
+                }
                 SessionEvent::Authenticated => {
+                    self.authentication = None;
                     self.skip_raw_input |= self.retrying;
                     self.retrying = false;
                     self.ready = true;
@@ -370,6 +395,7 @@ impl Pane {
                     self.status = "CONNECTED".into();
                 }
                 SessionEvent::Exited(code) => {
+                    self.authentication = None;
                     self.session = None;
                     self.drop_draft();
                     // An interactive password retry may fail or be cancelled.
@@ -403,10 +429,14 @@ impl Pane {
                 }
             }
         }
+        let awaiting_password = self.waiting_for_password();
         for bytes in self.terminal.drain_responses() {
-            if let Some(s) = &self.session {
+            if !awaiting_password && let Some(s) = &self.session {
                 let _ = s.send(&bytes);
             }
+        }
+        if awaiting_password && self.session.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(40));
         }
         if self.session.is_none() && self.target.is_some() && self.reconnect.due(now) {
             self.reconnect.begin_attempt();
@@ -414,6 +444,124 @@ impl Pane {
         }
         if let Some(delay) = self.reconnect.remaining(now) {
             ctx.request_repaint_after(delay.min(Duration::from_secs(1)));
+        }
+    }
+
+    fn waiting_for_password(&self) -> bool {
+        !self.ready
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.auth == AuthMethod::Password)
+    }
+
+    fn authentication_dialog(&mut self, ctx: &Context, id: PaneId) {
+        let Some(form) = self.authentication.as_mut() else {
+            return;
+        };
+        let edit_id = egui::Id::new(("ssh-auth-answer", id));
+        let auth_kind = form.prompt.kind;
+        let mut submit = false;
+        let mut cancel =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+        egui::Modal::new(egui::Id::new(("ssh-auth-modal", id))).show(ctx, |ui| {
+            let width = (ctx.content_rect().width() - 70.).clamp(100., 430.);
+            ui.set_width(width);
+            let heading = match auth_kind {
+                PromptKind::Secret => "SSH sign-in",
+                PromptKind::HostKey => "Verify server key",
+                PromptKind::Confirm => "Confirm SSH request",
+            };
+            ui.heading(heading);
+            ui.label(RichText::new(&self.title).color(MINT));
+            egui::ScrollArea::vertical()
+                .max_height(110.)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(form.prompt.description.trim()).wrap());
+                });
+            if auth_kind == PromptKind::Secret {
+                // Refuse malformed clipboard payloads wholesale, not partial
+                // lines that might otherwise authenticate a different password.
+                let rejected = ui.input_mut(|input| {
+                    let before = input.events.len();
+                    input.events.retain(|e| match e {
+                        egui::Event::Text(s)
+                        | egui::Event::Paste(s)
+                        | egui::Event::Ime(egui::ImeEvent::Commit(s)) => askpass::valid_answer(s),
+                        _ => true,
+                    });
+                    input.events.len() != before
+                });
+                let entered = ui.memory(|m| m.has_focus(edit_id))
+                    && ui.input(|input| {
+                        input.events.iter().any(|e| {
+                            matches!(e, egui::Event::Key {
+                        key: Key::Enter, pressed: true, repeat: false, modifiers, ..
+                    } if modifiers.is_none())
+                        })
+                    });
+                let mut out = egui::TextEdit::singleline(&mut *form.answer)
+                    .id(edit_id)
+                    .password(true)
+                    .hint_text("Password or code")
+                    .desired_width(width)
+                    .show(ui);
+                // egui's normal undo history stores unmasked input snapshots.
+                out.state.clear_undoer();
+                out.state.store(ctx, edit_id);
+                if form.focus && out.response.interact_rect.is_positive() && ui.is_visible() {
+                    out.response.request_focus();
+                    form.focus = false;
+                }
+                let valid = askpass::valid_answer(&form.answer);
+                if rejected || !valid {
+                    ui.label(
+                        RichText::new("Use a single line of up to 900 bytes.").color(layout::ERROR),
+                    );
+                }
+                ui.label(RichText::new("Not saved or sent to the terminal.").color(SOFT));
+                ui.horizontal(|ui| {
+                    let click = ui
+                        .add_enabled(!rejected && valid, egui::Button::new("Continue"))
+                        .clicked();
+                    submit = !rejected && valid && (entered || click);
+                    cancel |= ui.button("Cancel").clicked();
+                });
+            } else {
+                if auth_kind == PromptKind::HostKey {
+                    ui.label("Compare the fingerprint with a trusted source before continuing.");
+                }
+                ui.horizontal(|ui| {
+                    cancel |= ui.button("Cancel").clicked();
+                    submit = ui
+                        .button(if auth_kind == PromptKind::HostKey {
+                            "Trust and continue"
+                        } else {
+                            "Allow"
+                        })
+                        .clicked();
+                });
+            }
+        });
+        if cancel || submit {
+            if let Some(mut out) = egui::TextEdit::load_state(ctx, edit_id) {
+                out.clear_undoer();
+                out.store(ctx, edit_id);
+            }
+            ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            if cancel {
+                self.stop();
+            } else if let Some(AuthForm { prompt, answer, .. }) = self.authentication.take() {
+                prompt.submit(if auth_kind == PromptKind::Secret {
+                    answer
+                } else {
+                    Zeroizing::new("yes".into())
+                });
+                self.status = "OPENING SSH".into();
+                self.focus_terminal = true;
+                self.skip_raw_input = true;
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -613,6 +761,7 @@ impl Pane {
             let skip_raw_input = std::mem::take(&mut self.skip_raw_input);
             if active
                 && !skip_raw_input
+                && !self.waiting_for_password()
                 && (!self.retrying
                     || self
                         .target

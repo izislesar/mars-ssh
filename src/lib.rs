@@ -6,3 +6,5 @@ pub mod profiles;
 pub mod reconnect;
 pub mod session;
 pub mod terminal;
+
+pub mod askpass;

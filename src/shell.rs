@@ -761,7 +761,7 @@ impl Mars {
                                 if form.auth == AuthMethod::Password {
                                     ui.label(
                                     RichText::new(
-                                        "Enter the password in the SSH terminal. It is not saved.",
+                                        "Enter the password in a private sign-in dialog. It is not saved.",
                                     )
                                     .color(SOFT),
                                 );
@@ -1013,6 +1013,15 @@ impl eframe::App for Mars {
         }
         motion::set_reduced(ctx, self.reduce_motion);
         self.hosts.set_reduce_motion(self.reduce_motion);
+        let auth_modal = self.screen == Screen::Terminal
+            && self.editor.is_none()
+            && self
+                .panes
+                .get(&self.active)
+                .is_some_and(|p| p.authentication.is_some());
+        if auth_modal {
+            self.commands.cancel();
+        }
         let editor_at_frame_start = self.editor.is_some();
         if editor_at_frame_start
             && !egui::Popup::is_any_open(ctx)
@@ -1029,7 +1038,7 @@ impl eframe::App for Mars {
             }
         }
         let chrome_blocked =
-            editor_at_frame_start || self.editor.is_some() || self.commands.active();
+            auth_modal || editor_at_frame_start || self.editor.is_some() || self.commands.active();
         let mut screen = None;
         let mut tab = None;
         let mut close_tab = None;
@@ -1304,6 +1313,9 @@ impl eframe::App for Mars {
             self.perform(a, ctx);
         }
         self.draw_editor(ctx);
+        if auth_modal && let Some(pane) = self.panes.get_mut(&self.active) {
+            pane.authentication_dialog(ctx, self.active);
+        }
         let commands_open = self.commands.active() && self.editor.is_none();
         let command_alpha = motion::slide(ctx, "commands-menu", commands_open);
         if commands_open || command_alpha > 0. {

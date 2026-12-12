@@ -1,5 +1,5 @@
 //! Linux PTY transport. OpenSSH owns authentication, tty modes, host keys and config.
-use crate::profiles::AuthMethod;
+use crate::{askpass, profiles::AuthMethod};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -32,6 +32,7 @@ pub struct SshTarget {
 pub enum SessionEvent {
     Output(Vec<u8>),
     Authenticated,
+    AuthenticationPrompt(askpass::Prompt),
     Exited(Option<u32>),
     Fault(String),
 }
@@ -110,7 +111,7 @@ fn ssh_command(
     ]);
     cmd.arg(&control.path);
     // Never auto-accept a new host key on reconnect. A password reconnect
-    // opens a fresh interactive prompt; this layer never stores or replays it.
+    // opens a fresh prompt; this layer never stores or replays it.
     if retry {
         cmd.args(["-o", "StrictHostKeyChecking=yes"]);
         if target.auth != AuthMethod::Password {
@@ -156,6 +157,9 @@ fn ssh_command(
         AuthMethod::Password => {
             if target.identity.is_some() {
                 return Err("Password sign-in cannot specify a key file.".into());
+            }
+            if !retry {
+                cmd.args(["-o", "StrictHostKeyChecking=ask"]);
             }
             cmd.args([
                 "-o",
@@ -215,6 +219,7 @@ pub struct Session {
     finished: bool,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     _control: Option<Arc<Control>>,
+    askpass: Option<askpass::Broker>,
 }
 
 impl Session {
@@ -245,8 +250,28 @@ impl Session {
     ) -> Result<Self, String> {
         let control = Control::create()
             .map_err(|e| format!("Cannot create private SSH socket directory: {e}"))?;
-        let command = ssh_command(target, &control, retry)?;
-        Self::spawn(command, Some(Arc::new(control)), cols, rows, wake)
+        let mut command = ssh_command(target, &control, retry)?;
+        let askpass = if target.auth == AuthMethod::Password {
+            Some(
+                askpass::Broker::configure(
+                    &mut command,
+                    control.path.parent().expect("private SSH socket directory"),
+                )
+                .map_err(|e| format!("Cannot start the SSH password dialog: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let control = Arc::new(control);
+        let mut session = match Self::spawn(command, Some(control.clone()), cols, rows, wake) {
+            Ok(session) => session,
+            Err(error) => {
+                drop(askpass);
+                return Err(error);
+            }
+        };
+        session.askpass = askpass;
+        Ok(session)
     }
 
     pub fn demo(cols: u16, rows: u16, wake: impl Fn() + Send + 'static) -> Result<Self, String> {
@@ -300,6 +325,7 @@ impl Session {
             finished: false,
             child: child.clone(),
             _control: control.clone(),
+            askpass: None,
         };
         thread::Builder::new()
             .name("mars-pty".into())
@@ -360,7 +386,13 @@ impl Session {
         }
         let event = match self.events.try_recv() {
             Ok(event) => event,
-            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Empty) => {
+                return self
+                    .askpass
+                    .as_ref()?
+                    .poll()
+                    .map(SessionEvent::AuthenticationPrompt);
+            }
             Err(mpsc::TryRecvError::Disconnected) => {
                 SessionEvent::Fault("PTY worker stopped unexpectedly.".into())
             }
@@ -372,6 +404,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.askpass = None;
         // Serialize with try_wait to avoid signalling a reaped/reused pid.
         // Lock is never held across PTY I/O, backpressure or UI callbacks.
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
@@ -745,7 +778,9 @@ mod tests {
                     break;
                 }
                 Some(SessionEvent::Fault(e)) => panic!("{e}"),
-                Some(SessionEvent::Authenticated) => panic!("a demo shell isn't SSH"),
+                Some(SessionEvent::Authenticated | SessionEvent::AuthenticationPrompt(_)) => {
+                    panic!("a demo shell isn't SSH")
+                }
                 None => std::thread::sleep(Duration::from_millis(5)),
             }
         }
@@ -891,6 +926,145 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an explicitly provisioned loopback password fixture"]
+    fn real_loopback_gui_password() {
+        use crate::askpass::PromptKind;
+        use zeroize::Zeroizing;
+        let port = std::env::var("MARS_TEST_PASSWORD_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hosts = std::env::var("MARS_TEST_PASSWORD_HOSTS").unwrap();
+        let other_hosts = std::env::var("MARS_TEST_PASSWORD_CANCEL_HOSTS").unwrap();
+        let helper = PathBuf::from(std::env::var_os("MARS_TEST_PASSWORD_EXE").unwrap());
+        for phase in ["initial", "retry", "changed", "cancel"] {
+            let retry = matches!(phase, "retry" | "changed");
+            let control = Arc::new(Control::create().unwrap());
+            let target = SshTarget {
+                host: "127.0.0.1".into(),
+                user: Some("mars".into()),
+                port: Some(port),
+                identity: None,
+                auth: AuthMethod::Password,
+            };
+            let mut command = ssh_command(&target, &control, retry).unwrap();
+            for arg in command.get_argv_mut() {
+                if arg == "ControlMaster=yes" {
+                    *arg = "ControlMaster=no".into();
+                } else if arg == control.path.as_os_str() {
+                    *arg = "none".into();
+                }
+            }
+            let hosts = format!(
+                "UserKnownHostsFile={}",
+                if phase == "cancel" {
+                    &other_hosts
+                } else {
+                    &hosts
+                }
+            );
+            command.get_argv_mut().splice(
+                1..1,
+                [
+                    "-F",
+                    "none",
+                    "-o",
+                    &hosts,
+                    "-o",
+                    "GlobalKnownHostsFile=/dev/null",
+                    "-o",
+                    "UpdateHostKeys=no",
+                ]
+                .map(std::ffi::OsString::from),
+            );
+            let broker = askpass::Broker::configure_with_helper(
+                &mut command,
+                control.path.parent().unwrap(),
+                &helper,
+            )
+            .unwrap();
+            let ticket = control.path.with_file_name("askpass");
+            assert_eq!(
+                fs::metadata(&ticket).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let mut session =
+                Session::spawn(command, Some(control.clone()), 80, 24, || {}).unwrap();
+            session.askpass = Some(broker);
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut prompts = vec![];
+            let mut output = Vec::new();
+            let mut answers = 0;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out in {phase}; prompts={prompts:?}"
+                );
+                match session.poll() {
+                    Some(SessionEvent::Output(bytes)) => output.extend(bytes),
+                    Some(SessionEvent::AuthenticationPrompt(prompt)) => {
+                        prompts.push(prompt.kind);
+                        let answer = match prompt.kind {
+                            PromptKind::HostKey => {
+                                assert!(prompt.description.contains("SHA256:"));
+                                if phase == "cancel" {
+                                    drop(prompt);
+                                    continue;
+                                }
+                                assert_eq!(phase, "initial");
+                                "yes"
+                            }
+                            PromptKind::Secret => {
+                                answers += 1;
+                                match (phase, answers) {
+                                    ("initial", 1) => "wrong synthetic",
+                                    ("initial", 2) => "good ß password",
+                                    ("retry", 1) => "fresh synthetic",
+                                    _ => panic!("unexpected password request in {phase}"),
+                                }
+                            }
+                            PromptKind::Confirm => panic!("unexpected confirmation in {phase}"),
+                        };
+                        prompt.submit(Zeroizing::new(answer.into()));
+                    }
+                    Some(SessionEvent::Exited(code)) => {
+                        assert_eq!(
+                            code,
+                            Some(if retry && phase == "retry" || phase == "initial" {
+                                0
+                            } else {
+                                255
+                            }),
+                            "phase={phase}, output={}",
+                            String::from_utf8_lossy(&output)
+                        );
+                        break;
+                    }
+                    Some(SessionEvent::Fault(e)) => panic!("{e}"),
+                    Some(SessionEvent::Authenticated) => {
+                        panic!("the test does not run SSH multiplexing")
+                    }
+                    None => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            let output = String::from_utf8_lossy(&output);
+            let expected: &[PromptKind] = match phase {
+                "initial" => &[PromptKind::HostKey, PromptKind::Secret, PromptKind::Secret],
+                "retry" => &[PromptKind::Secret],
+                "changed" => &[],
+                "cancel" => &[PromptKind::HostKey],
+                _ => unreachable!(),
+            };
+            assert_eq!(prompts, expected, "{phase}: {output}");
+            for secret in ["wrong synthetic", "good ß password", "fresh synthetic"] {
+                assert!(!output.contains(secret), "credential echoed in {phase}");
+            }
+            drop(session);
+            assert!(!ticket.exists());
+        }
+    }
+
+    #[test]
     #[ignore = "requires an explicitly provisioned loopback fixture"]
     fn real_loopback_ssh() {
         use crate::reconnect::Reconnect;
@@ -919,6 +1093,9 @@ mod tests {
                         break;
                     }
                     Some(SessionEvent::Fault(e)) => panic!("{e}"),
+                    Some(SessionEvent::AuthenticationPrompt(_)) => {
+                        panic!("Key auth shouldn't use the GUI password broker")
+                    }
                     None => thread::sleep(Duration::from_millis(5)),
                 }
             }
@@ -976,6 +1153,9 @@ mod tests {
                         break;
                     }
                     Some(SessionEvent::Fault(e)) => panic!("{e}"),
+                    Some(SessionEvent::AuthenticationPrompt(_)) => {
+                        panic!("Key auth shouldn't use the GUI password broker")
+                    }
                     None => thread::sleep(Duration::from_millis(5)),
                 }
             }

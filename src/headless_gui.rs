@@ -317,3 +317,70 @@ mod headless_v02;
 
 #[path = "headless_v022.rs"]
 mod headless_v022;
+
+#[test]
+fn password_dialog_masks_input_rejects_bad_paste_and_does_not_save() {
+    let mut d = Desktop::new();
+    let active = d.app.active;
+    let (prompt, answer) =
+        askpass::Prompt::channel(PromptKind::Secret, "Synthetic server password:".into());
+    d.app.panes.get_mut(&active).unwrap().authentication = Some(AuthForm {
+        prompt,
+        answer: Zeroizing::new(String::new()),
+        focus: true,
+    });
+    d.settle();
+    assert!(d.visible("SSH sign-in"));
+    d.paint(vec![Event::Text("one test password".into())]);
+    assert!(
+        d.labels
+            .iter()
+            .all(|(s, _)| !s.contains("one test password"))
+    );
+    let output = d.paint_frame(vec![Event::Copy], Modifiers::NONE);
+    assert!(
+        !output
+            .iter()
+            .any(|e| matches!(e, egui::OutputCommand::CopyText(_)))
+    );
+    d.paint(vec![
+        Event::Paste("must\nnot be sent".into()),
+        Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert!(answer.try_recv().is_err());
+    d.click("Continue", 0);
+    assert_eq!(&*answer.try_recv().unwrap(), "one test password");
+    assert!(d.app.panes[&active].authentication.is_none());
+    assert!(d.app.profiles.profiles.is_empty());
+}
+
+#[test]
+fn server_key_requires_a_separate_explicit_confirmation() {
+    let mut d = Desktop::new();
+    let active = d.app.active;
+    let (prompt, answer) = askpass::Prompt::channel(PromptKind::HostKey, "SHA256:fixture".into());
+    d.app.panes.get_mut(&active).unwrap().authentication = Some(AuthForm {
+        prompt,
+        answer: Zeroizing::new(String::new()),
+        focus: true,
+    });
+    d.settle();
+    assert!(d.visible("Verify server key"));
+    assert!(d.visible("SHA256:fixture"));
+    d.paint(vec![Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(answer.try_recv().is_err());
+    d.click("Trust and continue", 0);
+    assert_eq!(&*answer.try_recv().unwrap(), "yes");
+}
