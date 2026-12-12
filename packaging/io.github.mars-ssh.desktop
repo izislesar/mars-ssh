@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Mars SSH
+GenericName=SSH client
+GenericName[ru]=SSH-клиент
+Comment=Open SSH sessions in split terminal panes
+Comment[ru]=Открывайте SSH-сеансы в нескольких панелях терминала
+Exec=mars-ssh
+Icon=io.github.mars-ssh
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=ssh;terminal;server;
+Keywords[ru]=ssh;терминал;сервер;

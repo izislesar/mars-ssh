@@ -1,0 +1,39 @@
+# Local source-tree package. Run makepkg -si from packaging/ in the unpacked project.
+pkgname=mars-ssh
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native OpenSSH client with split terminal panes'
+arch=('x86_64')
+depends=('bash' 'glibc' 'gcc-libs' 'openssh' 'libglvnd' 'wayland'
+         'libx11' 'libxcb' 'libxext' 'libxfixes' 'libxi' 'libxcursor'
+         'libxrandr' 'libxkbcommon' 'libxkbcommon-x11')
+makedepends=('cargo' 'pkgconf' 'desktop-file-utils')
+
+prepare() {
+    local tree="$srcdir/$pkgname-$pkgver" entry
+    mkdir -p "$tree/packaging"
+    cd "$startdir/.."
+    cp -R Cargo.toml Cargo.lock src "$tree/"
+    for entry in assets tests; do
+        if [[ -d "$entry" ]]; then cp -R "$entry" "$tree/"; fi
+    done
+    cp packaging/{install.sh,io.github.mars-ssh.desktop,io.github.mars-ssh.svg} "$tree/packaging/"
+    cd "$tree"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    CARGO_TARGET_DIR=target cargo build --release --frozen
+}
+
+check() {
+    cd "$srcdir/$pkgname-$pkgver"
+    desktop-file-validate packaging/io.github.mars-ssh.desktop
+    CARGO_TARGET_DIR=target cargo test --release --frozen
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    DESTDIR="$pkgdir" PREFIX=/usr sh packaging/install.sh
+}

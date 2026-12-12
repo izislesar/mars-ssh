@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Mars SSH</title>
+  <defs>
+    <linearGradient id="space" x2="0.35" y2="1">
+      <stop stop-color="#21313f"/>
+      <stop offset="1" stop-color="#0c1016"/>
+    </linearGradient>
+    <linearGradient id="mars" x2="0.75" y2="1">
+      <stop stop-color="#ffc294"/>
+      <stop offset="1" stop-color="#fc6a52"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="31" fill="url(#space)"/>
+  <circle cx="87" cy="41" r="20" fill="url(#mars)"/>
+  <path d="M56 49c-2 2-3 5-2 6 3 6 18 2 37-6 15-7 27-16 24-21-1-2-4-2-8-2"
+        fill="none" stroke="#ffe0bf" stroke-width="4" stroke-linecap="round"/>
+  <path d="m27 48 25 21-25 21m33 2h30" fill="none" stroke="#80e3cb"
+        stroke-linecap="round" stroke-linejoin="round" stroke-width="10"/>
+</svg>
