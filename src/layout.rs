@@ -1,14 +1,18 @@
 //! Split panes and the shared window palette. Sessions live outside the tree.
 use eframe::egui::{self, Color32, Rect, Ui, emath::GuiRounding};
 
-pub const BG: Color32 = Color32::from_rgb(0x10, 0x14, 0x19);
-pub const PANEL: Color32 = Color32::from_rgb(0x17, 0x1D, 0x24);
-pub const BORDER: Color32 = Color32::from_rgb(0x32, 0x3E, 0x4D);
-pub const TEXT: Color32 = Color32::from_rgb(0xE3, 0xE8, 0xEF);
-pub const MUTED: Color32 = Color32::from_rgb(0x98, 0xA8, 0xBC);
-pub const ACCENT: Color32 = Color32::from_rgb(0x80, 0xE3, 0xCB);
-pub const WARN: Color32 = Color32::from_rgb(0xF5, 0xC4, 0x7E);
-pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0x99, 0x8B);
+pub const BG: Color32 = Color32::from_rgb(0x17, 0x17, 0x16);
+pub const PANEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x1B);
+pub const BORDER: Color32 = Color32::from_rgb(0x39, 0x36, 0x33);
+pub const TEXT: Color32 = Color32::from_rgb(0xF3, 0xED, 0xE3);
+pub const MUTED: Color32 = Color32::from_rgb(0xBE, 0xB6, 0xA9);
+pub const ACCENT: Color32 = Color32::from_rgb(0xEF, 0xB4, 0x8C);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x19, 0x16, 0x13);
+pub const CONNECTED: Color32 = Color32::from_rgb(0x98, 0xBE, 0x88);
+pub const HOVER: Color32 = Color32::from_rgb(0x28, 0x25, 0x22);
+pub const SELECTED: Color32 = Color32::from_rgb(0x39, 0x30, 0x29);
+pub const ERROR: Color32 = Color32::from_rgb(0xF2, 0x9C, 0x91);
+pub const WARN: Color32 = ACCENT;
 
 pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -26,7 +30,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.hyperlink_color = ACCENT;
         v.warn_fg_color = WARN;
         v.error_fg_color = ERROR;
-        v.selection.bg_fill = Color32::from_rgb(0x20, 0x4F, 0x50);
+        v.selection.bg_fill = SELECTED;
         v.selection.stroke = egui::Stroke::new(1_f32, ACCENT);
         v.text_cursor.stroke.color = ACCENT;
         let w = &mut v.widgets;
@@ -34,15 +38,15 @@ pub fn apply_theme(ctx: &egui::Context) {
         w.noninteractive.bg_stroke.color = BORDER;
         w.noninteractive.bg_fill = PANEL;
         for (widget, fill, ink) in [
-            (&mut w.inactive, Color32::from_rgb(0x22, 0x2B, 0x36), TEXT),
-            (&mut w.hovered, BORDER, TEXT),
+            (&mut w.inactive, PANEL, TEXT),
+            (&mut w.hovered, HOVER, TEXT),
             (&mut w.active, v.selection.bg_fill, ACCENT),
             (&mut w.open, v.selection.bg_fill, ACCENT),
         ] {
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;
             widget.fg_stroke.color = ink;
-            widget.corner_radius = 5.into();
+            widget.corner_radius = 6.into();
             widget.expansion = 0.;
         }
         w.inactive.bg_stroke = egui::Stroke::NONE;
@@ -60,6 +64,107 @@ pub enum Axis {
     Horizontal,
     /// Top and bottom.
     Vertical,
+}
+
+impl Axis {
+    fn index(self) -> usize {
+        match self {
+            Self::Horizontal => 0,
+            Self::Vertical => 1,
+        }
+    }
+
+    fn minimum(self) -> f32 {
+        match self {
+            Self::Horizontal => 144.,
+            Self::Vertical => 80.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DockEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl DockEdge {
+    /// Normalize by the pane size so even a short, wide pane has four
+    /// reachable edges. Its central third is a safe place to cancel a drop.
+    pub fn at(rect: Rect, pos: egui::Pos2) -> Option<Self> {
+        if !inside(rect, pos) {
+            return None;
+        }
+        let delta = pos - rect.center();
+        let x = delta.x / rect.width();
+        let y = delta.y / rect.height();
+        if x.abs().max(y.abs()) < 0.17 {
+            return None;
+        }
+        Some(if x.abs() >= y.abs() {
+            if x < 0. { Self::Left } else { Self::Right }
+        } else if y < 0. {
+            Self::Top
+        } else {
+            Self::Bottom
+        })
+    }
+
+    fn axis(self) -> Axis {
+        match self {
+            Self::Left | Self::Right => Axis::Horizontal,
+            Self::Top | Self::Bottom => Axis::Vertical,
+        }
+    }
+
+    fn first(self) -> bool {
+        matches!(self, Self::Left | Self::Top)
+    }
+
+    /// The new host occupies half the target, excluding the divider.
+    pub fn preview(self, rect: Rect) -> Rect {
+        self.preview_at_scale(rect, 1.)
+    }
+
+    pub fn preview_at_scale(self, rect: Rect, pixels_per_point: f32) -> Rect {
+        if !rect.is_finite() || !rect.is_positive() {
+            return Rect::NOTHING;
+        }
+        let axis = self.axis();
+        let min = axis.minimum();
+        let (a, b) = split_rects(rect, axis, 0.5, (min, min), pixels_per_point);
+        if self.first() { a } else { b }
+    }
+}
+
+fn inside(rect: Rect, pos: egui::Pos2) -> bool {
+    rect.is_positive() && rect.is_finite() && rect.contains(pos)
+}
+
+/// Use this frame's clipped rectangles. In particular, a divider can't be
+/// mistaken for either adjacent terminal when a drag ends in the gutter.
+pub fn pane_at(panes: &[(PaneId, Rect)], pos: egui::Pos2) -> Option<(PaneId, Rect)> {
+    panes
+        .iter()
+        .rev()
+        .copied()
+        .find(|&(_, rect)| inside(rect, pos))
+}
+
+/// Draw after the terminal panes; this preview never captures input.
+pub fn paint_drop_preview(ui: &Ui, rect: Rect) {
+    if !rect.is_positive() || !rect.is_finite() {
+        return;
+    }
+    ui.painter_at(rect).rect(
+        rect,
+        6,
+        ACCENT.gamma_multiply(0.13),
+        (2., ACCENT),
+        egui::StrokeKind::Inside,
+    );
 }
 
 #[derive(Debug, PartialEq)]
@@ -88,18 +193,50 @@ impl Layout {
     }
 
     pub fn split(&mut self, old: PaneId, new: PaneId, axis: Axis) -> bool {
+        let edge = match axis {
+            Axis::Horizontal => DockEdge::Right,
+            Axis::Vertical => DockEdge::Bottom,
+        };
+        self.dock(old, new, edge)
+    }
+
+    /// Insert a fresh pane, keeping the target and all its ancestors alive.
+    pub fn dock(&mut self, target: PaneId, new: PaneId, edge: DockEdge) -> bool {
         if self.leaf_mut(new).is_some() {
             return false;
         }
-        let Some(leaf) = self.leaf_mut(old) else {
+        let Some(leaf) = self.leaf_mut(target) else {
             return false;
         };
+        let mut children = [Self::Pane(target), Self::Pane(new)];
+        if edge.first() {
+            children.swap(0, 1);
+        }
         *leaf = Self::Split {
-            axis,
+            axis: edge.axis(),
             ratio: 0.5,
-            children: Box::new([Self::Pane(old), Self::Pane(new)]),
+            children: Box::new(children),
         };
         true
+    }
+
+    /// Swap only the IDs, not the panes' sessions, drafts or split ratios.
+    /// No mutation occurs unless both leaves exist under a common split.
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b {
+            return false;
+        }
+        let Self::Split { children, .. } = self else {
+            return false;
+        };
+        let [left, right] = children.as_mut();
+        for (x, y) in [(a, b), (b, a)] {
+            if let (Some(first), Some(second)) = (left.leaf_mut(x), right.leaf_mut(y)) {
+                std::mem::swap(first, second);
+                return true;
+            }
+        }
+        left.swap(a, b) || right.swap(a, b)
     }
 
     /// Collapse the direct parent, preserving all other divider positions.
@@ -120,10 +257,7 @@ impl Layout {
 
     fn minimum(&self, along: Axis) -> f32 {
         match self {
-            Self::Pane(_) => match along {
-                Axis::Horizontal => 144.,
-                Axis::Vertical => 80.,
-            },
+            Self::Pane(_) => along.minimum(),
             Self::Split { axis, children, .. } => {
                 let a = children[0].minimum(along);
                 let b = children[1].minimum(along);
@@ -170,55 +304,75 @@ impl Layout {
     }
 }
 
+fn gutter(size: f32) -> f32 {
+    GUTTER.min(size * 0.2)
+}
+
+/// Identical sizing rules for the non-interactive preview and live divider.
+fn split_rects(
+    rect: Rect,
+    axis: Axis,
+    ratio: f32,
+    (min_a, min_b): (f32, f32),
+    pixels_per_point: f32,
+) -> (Rect, Rect) {
+    let d = axis.index();
+    let size = rect.size()[d];
+    let gap = gutter(size);
+    let usable = size - gap;
+    // Shrink in proportion when the window is too small, but keep the
+    // preferred ratio so enlarging the window restores the layout.
+    let cut = if usable <= min_a + min_b {
+        usable * min_a / (min_a + min_b)
+    } else {
+        // Snap in screen pixels so the ratio round trip cannot lose a
+        // terminal column on release at an exact cell boundary.
+        let snapped =
+            (rect.min[d] + usable * ratio).round_to_pixels(pixels_per_point) - rect.min[d];
+        snapped.clamp(min_a, (usable - min_b).max(min_a))
+    };
+    let mut a = rect;
+    let mut b = rect;
+    a.max[d] = rect.min[d] + cut;
+    b.min[d] = a.max[d] + gap;
+    (a, b)
+}
+
 fn divider(
     ui: &mut Ui,
     rect: Rect,
     id: egui::Id,
     axis: Axis,
     ratio: &mut f32,
-    (min_a, min_b): (f32, f32),
+    mins: (f32, f32),
 ) -> (Rect, Rect) {
-    let (d, cursor) = match axis {
-        Axis::Horizontal => (0, egui::CursorIcon::ResizeHorizontal),
-        Axis::Vertical => (1, egui::CursorIcon::ResizeVertical),
+    let d = axis.index();
+    let cursor = match axis {
+        Axis::Horizontal => egui::CursorIcon::ResizeHorizontal,
+        Axis::Vertical => egui::CursorIcon::ResizeVertical,
     };
     let size = rect.size()[d];
-    let gap = GUTTER.min(size * 0.2);
+    let gap = gutter(size);
     let usable = size - gap;
-    // Shrink in proportion when the window is too small, but keep the
-    // user's preferred ratio so enlarging the window restores the layout.
-    let clamp = |x: f32| {
-        if usable <= min_a + min_b {
-            usable * min_a / (min_a + min_b)
-        } else {
-            // Snap in screen pixels so the ratio round trip cannot lose a
-            // terminal column on release at an exact cell boundary.
-            let snapped =
-                (rect.min[d] + x).round_to_pixels(ui.painter().pixels_per_point()) - rect.min[d];
-            snapped.clamp(min_a, (usable - min_b).max(min_a))
-        }
-    };
-    let mut cut = clamp(usable * *ratio);
+    let ppp = ui.painter().pixels_per_point();
+    let panes = |r| split_rects(rect, axis, r, mins, ppp);
+    let (mut a, mut b) = panes(*ratio);
     let mut handle = rect;
-    handle.min[d] += cut;
-    handle.max[d] = handle.min[d] + gap;
+    handle.min[d] = a.max[d];
+    handle.max[d] = b.min[d];
     let response = ui
         .interact(handle, id, egui::Sense::click_and_drag())
         .on_hover_and_drag_cursor(cursor);
     if response.double_clicked() {
         *ratio = 0.5;
-        cut = clamp(usable * *ratio);
+        (a, b) = panes(*ratio);
     } else if response.dragged()
-        && usable > min_a + min_b
+        && usable > mins.0 + mins.1
         && let Some(pos) = response.interact_pointer_pos()
     {
-        cut = clamp(pos[d] - rect.min[d] - gap * 0.5);
-        *ratio = cut / usable;
+        (a, b) = panes((pos[d] - rect.min[d] - gap * 0.5) / usable);
+        *ratio = a.size()[d] / usable;
     }
-    let mut a = rect;
-    let mut b = rect;
-    a.max[d] = rect.min[d] + cut;
-    b.min[d] = a.max[d] + gap;
     let center = a.max[d] + gap * 0.5;
     let mut line = [rect.min, rect.max];
     line[0][d] = center;
@@ -234,8 +388,129 @@ fn divider(
 
 #[cfg(test)]
 mod tests {
-    use super::{Axis::*, Layout, Layout::Pane, PaneId, Rect, egui};
+    use super::{
+        Axis::*, DockEdge, DockEdge::*, GUTTER, Layout, Layout::Pane, PaneId, Rect, egui, pane_at,
+    };
     use egui::{Context, Event, RawInput, pos2, vec2};
+
+    #[test]
+    fn docking_replaces_only_the_destination_and_preserves_old_split_ratios() {
+        for (edge, axis, pair) in [
+            (Left, Horizontal, [Pane(3), Pane(2)]),
+            (Right, Horizontal, [Pane(2), Pane(3)]),
+            (Top, Vertical, [Pane(3), Pane(2)]),
+            (Bottom, Vertical, [Pane(2), Pane(3)]),
+        ] {
+            let mut tree = Layout::Split {
+                axis: Horizontal,
+                ratio: 0.37,
+                children: Box::new([Pane(1), Pane(2)]),
+            };
+            assert!(!tree.dock(2, 1, edge));
+            assert!(!tree.dock(2, 2, edge));
+            assert!(!tree.dock(99, 3, edge));
+            assert!(tree.dock(2, 3, edge));
+            assert_eq!(
+                tree,
+                Layout::Split {
+                    axis: Horizontal,
+                    ratio: 0.37,
+                    children: Box::new([
+                        Pane(1),
+                        Layout::Split {
+                            axis,
+                            ratio: 0.5,
+                            children: Box::new(pair)
+                        }
+                    ]),
+                }
+            );
+            assert!(tree.remove(2));
+            assert!(tree.remove(1));
+            assert_eq!(tree, Pane(3));
+        }
+    }
+
+    #[test]
+    fn swapping_live_panes_changes_only_leaf_ids_and_is_reversible() {
+        let mut tree = Layout::Split {
+            axis: Horizontal,
+            ratio: 0.25,
+            children: Box::new([
+                Pane(9),
+                Layout::Split {
+                    axis: Vertical,
+                    ratio: 0.65,
+                    children: Box::new([Pane(3), Pane(4)]),
+                },
+            ]),
+        };
+        let ctx = Context::default();
+        let size = vec2(900., 540.);
+        let before = frame(&ctx, &mut tree, size, vec![]);
+        assert!(!tree.swap(9, 9));
+        assert!(!tree.swap(9, 7));
+        assert!(!tree.swap(0, 4));
+        assert_eq!(frame(&ctx, &mut tree, size, vec![]), before);
+        assert!(tree.swap(4, 9));
+        let after = frame(&ctx, &mut tree, size, vec![]);
+        assert_eq!(
+            after,
+            vec![(4, before[0].1), (3, before[1].1), (9, before[2].1)]
+        );
+        assert!(tree.swap(9, 4));
+        assert_eq!(frame(&ctx, &mut tree, size, vec![]), before);
+        assert!(tree.swap(3, 4));
+        assert_eq!(frame(&ctx, &mut tree, size, vec![])[1].0, 4);
+    }
+
+    #[test]
+    fn hit_testing_excludes_gutters_and_neutral_center_and_handles_aspect_ratio() {
+        let a = Rect::from_min_size(pos2(20., 40.), vec2(600., 120.));
+        let b = Rect::from_min_size(pos2(626., 40.), vec2(150., 120.));
+        let rects = [(4, a), (6, b)];
+        assert_eq!(pane_at(&rects, b.center()), Some((6, b)));
+        assert_eq!(pane_at(&rects, pos2(623., 90.)), None);
+        assert_eq!(pane_at(&rects, pos2(19., 90.)), None);
+        assert_eq!(pane_at(&[], pos2(1., 1.)), None);
+        assert_eq!(pane_at(&[(1, Rect::ZERO)], pos2(0., 0.)), None);
+        assert_eq!(DockEdge::at(a, a.center()), None);
+        assert_eq!(DockEdge::at(a, pos2(415., 119.)), None);
+        assert_eq!(DockEdge::at(a, pos2(19., 90.)), None);
+        assert_eq!(DockEdge::at(Rect::ZERO, pos2(0., 0.)), None);
+        assert_eq!(DockEdge::at(a, pos2(80., 70.)), Some(Left));
+        assert_eq!(DockEdge::at(a, pos2(440., 100.)), Some(Right));
+        assert_eq!(DockEdge::at(a, pos2(320., 45.)), Some(Top));
+        assert_eq!(DockEdge::at(a, pos2(230., 155.)), Some(Bottom));
+    }
+
+    #[test]
+    fn drop_preview_matches_real_docked_leaf_even_at_small_sizes() {
+        let ctx = Context::default();
+        for size in [vec2(905., 541.), vec2(9., 7.)] {
+            for edge in [Left, Right, Top, Bottom] {
+                let rect = Rect::from_min_size(pos2(0., 0.), size);
+                let preview = edge.preview(rect);
+                assert!(preview.is_positive() && rect.contains_rect(preview));
+                let mut tree = Layout::new(1);
+                assert!(tree.dock(1, 2, edge));
+                let drawn = frame(&ctx, &mut tree, size, vec![]);
+                let pane = drawn.iter().find(|(id, _)| *id == 2).unwrap().1;
+                assert!((preview.min - pane.min).length() < 0.01);
+                assert!((preview.max - pane.max).length() < 0.01);
+                if size.x > 100. {
+                    let before = drawn[0].1;
+                    let after = drawn[1].1;
+                    let gap = if matches!(edge, Left | Right) {
+                        after.left() - before.right()
+                    } else {
+                        after.top() - before.bottom()
+                    };
+                    assert_eq!(gap, GUTTER);
+                }
+            }
+        }
+    }
 
     #[test]
     fn split_only_the_requested_leaf_in_order() {

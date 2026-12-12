@@ -565,8 +565,6 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.33.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec6687e5bb551702f4ad10ac428bab12acf9d53047ebb1082d4a0ed8c6251a29"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -1230,10 +1228,11 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mars-ssh"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "alacritty_terminal",
  "eframe",
+ "egui-winit",
  "portable-pty",
  "rustix 1.1.6",
  "serde",

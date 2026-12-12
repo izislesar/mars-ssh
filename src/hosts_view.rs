@@ -1,0 +1,1789 @@
+//! Host browser. Owns transient navigation state, never credentials or sessions.
+use eframe::egui::{
+    self, Align2, Color32, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui,
+    WidgetInfo, WidgetType, pos2, vec2,
+};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Default)]
+pub struct HostRow {
+    pub id: String,
+    pub alias: String,
+    pub address: String,
+    pub user: String,
+    pub port: Option<u16>,
+    pub group: String,
+    pub starred: bool,
+    pub connected: bool,
+    pub last_used: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostDragOrigin {
+    Tree,
+    Table,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostDrag(pub String, pub HostDragOrigin);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostAction {
+    Hosts,
+    NewHost,
+    NewGroup,
+    Edit(String),
+    RenameGroup(String),
+    DeleteGroup(String),
+    ToggleStar(String),
+    Duplicate(String),
+    Delete(String),
+    Connect(String),
+    SplitRight(String),
+    SplitBelow(String),
+    Keys,
+    Settings,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    Starred,
+    Recent,
+    Group(String),
+}
+
+impl Filter {
+    fn matches(&self, h: &HostRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Recent => h.last_used.is_some() || h.connected,
+            Self::Starred => h.starred,
+            Self::Group(name) => h.group == *name,
+        }
+    }
+}
+
+fn matches_query(h: &HostRow, query: &str) -> bool {
+    query.is_empty()
+        || [&h.alias, &h.address, &h.user].into_iter().any(|field| {
+            // Most aliases and addresses are already lowercase. Avoid allocating
+            // three lowercase copies on each repaint of a filtered list.
+            if field.is_ascii() && !field.bytes().any(|b| b.is_ascii_uppercase()) {
+                field.contains(query)
+            } else {
+                field.to_lowercase().contains(query)
+            }
+        })
+}
+
+#[derive(Default)]
+pub struct HostsView {
+    filter: Filter,
+    search: String,
+    selected: Option<String>,
+    focus_search: bool,
+    groups: Vec<String>,
+    expanded: BTreeSet<String>,
+    split_target: Option<String>,
+    key_selection: bool,
+    offset: f32,
+    last_index: Option<usize>,
+    reveal_saved: bool,
+}
+
+impl HostsView {
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    pub fn select(&mut self, id: &str) {
+        self.selected = Some(id.to_owned());
+        self.reveal_saved = true;
+        self.key_selection = false;
+        self.last_index = None;
+    }
+
+    pub fn focus_search(&mut self) {
+        self.focus_search = true;
+    }
+
+    pub fn set_groups(&mut self, groups: &[String]) {
+        if self.groups != groups {
+            self.groups = groups.to_vec();
+            self.expanded
+                .retain(|name| name.is_empty() || groups.contains(name));
+            if matches!(&self.filter, Filter::Group(g) if !g.is_empty() && !groups.contains(g)) {
+                self.filter = Filter::All;
+            }
+        }
+    }
+
+    pub fn set_split_target(&mut self, target: Option<String>) {
+        self.split_target = target;
+    }
+
+    fn visible<'a>(&mut self, hosts: &'a [HostRow]) -> Vec<&'a HostRow> {
+        let mut query = self.search.trim().to_lowercase();
+        // A saved host can have changed its alias or group. Don't silently
+        // replace it with an unrelated host matching the pre-edit search.
+        if std::mem::take(&mut self.reveal_saved)
+            && let Some(h) = hosts.iter().find(|h| self.selected() == Some(&h.id))
+        {
+            if !self.filter.matches(h) {
+                self.filter = Filter::All;
+            }
+            if !matches_query(h, &query) {
+                self.search.clear();
+                query.clear();
+            }
+        }
+        let mut rows: Vec<_> = hosts
+            .iter()
+            .filter(|h| self.filter.matches(h) && matches_query(h, &query))
+            .collect();
+        if self.filter == Filter::Recent {
+            rows.sort_by_key(|h| std::cmp::Reverse((h.connected, h.last_used)));
+        } else {
+            rows.sort_by_key(|h| !h.starred);
+        }
+        if !rows.iter().any(|h| self.selected() == Some(h.id.as_str())) {
+            self.selected = rows.first().map(|h| h.id.clone());
+            self.key_selection = false;
+            self.last_index = None;
+        }
+        rows
+    }
+}
+
+fn last_used(host: &HostRow, now: u64) -> String {
+    if host.connected {
+        return "Now".into();
+    }
+    let Some(last) = host.last_used else {
+        return "Never".into();
+    };
+    match now.saturating_sub(last) {
+        0..60 => "Now".into(),
+        t @ 60..3600 => format!("{}m ago", t / 60),
+        t @ 3600..86400 => format!("{}h ago", t / 3600),
+        86400..172800 => "Yesterday".into(),
+        t => format!("{}d ago", t / 86400),
+    }
+}
+
+use mars_ssh::layout::{
+    ACCENT, BG, BORDER, CONNECTED, HOVER, MUTED, ON_ACCENT, PANEL, SELECTED, TEXT,
+};
+
+const ROW: f32 = 52.;
+const CONTROL: f32 = 44.;
+
+fn band(rect: Rect, dy: f32, height: f32) -> Rect {
+    Rect::from_min_size(rect.min + vec2(0., dy), vec2(rect.width(), height))
+}
+
+fn col(rect: Rect, dx: f32, width: f32) -> Rect {
+    Rect::from_min_size(rect.min + vec2(dx, 0.), vec2(width.max(0.), rect.height()))
+}
+
+fn stroke(color: Color32) -> Stroke {
+    Stroke::new(1.5_f32, color)
+}
+
+fn outline(p: &Painter, r: Rect, radius: u8, color: Color32, width: f32) {
+    p.rect_stroke(
+        r,
+        radius,
+        Stroke::new(width, color),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// A single physical line. Truncation does not change the stored or copied value.
+fn text(p: &Painter, r: Rect, s: &str, font: FontId, ink: Color32) {
+    if r.width() <= 0. {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(s.into(), font, ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
+    let galley = p.layout_job(job);
+    let pos = r.left_center() - vec2(0., galley.size().y * 0.5);
+    if galley.elided || galley.size().x > r.width() {
+        p.with_clip_rect(r).galley(pos, galley, ink);
+    } else {
+        p.galley(pos, galley, ink);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Add,
+    Search,
+    List,
+    Star(bool),
+    Recent,
+    Folder,
+    Expand(bool),
+    Key,
+    Gear,
+    More,
+    SplitRight,
+    SplitBelow,
+    Edit,
+    Enter,
+    Clear,
+}
+
+/// The kit uses 16-point outlines, not font-specific symbols.
+fn icon(p: &Painter, c: Pos2, which: Icon, ink: Color32) {
+    let pen = stroke(ink);
+    let path = |points: &[(f32, f32)]| {
+        p.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| c + vec2(x, y)).collect(),
+            pen,
+        ));
+    };
+    match which {
+        Icon::Add => {
+            path(&[(-7., 0.), (7., 0.)]);
+            path(&[(0., -7.), (0., 7.)]);
+        }
+        Icon::Clear => {
+            path(&[(-5., -5.), (5., 5.)]);
+            path(&[(-5., 5.), (5., -5.)]);
+        }
+        Icon::List => {
+            for y in [-5., 0., 5.] {
+                path(&[(-3., y), (8., y)]);
+                p.circle_filled(c + vec2(-7., y), 1., ink);
+            }
+        }
+        Icon::Recent => {
+            p.circle_stroke(c, 8., pen);
+            path(&[(0., -5.), (0., 0.), (4., 2.)]);
+        }
+        Icon::Search => {
+            p.circle_stroke(c - vec2(2., 2.), 6., pen);
+            path(&[(2., 2.), (8., 8.)]);
+        }
+        Icon::Folder => path(&[
+            (-8., 6.),
+            (-8., -6.),
+            (-2., -6.),
+            (0., -4.),
+            (8., -4.),
+            (8., 6.),
+            (-8., 6.),
+        ]),
+        Icon::Expand(true) => path(&[(-5., -2.), (0., 3.), (5., -2.)]),
+        Icon::Expand(false) => path(&[(-2., -5.), (3., 0.), (-2., 5.)]),
+        Icon::Star(filled) => {
+            let points: Vec<_> = (0..10)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 5.;
+                    c + vec2(a.sin(), -a.cos()) * if i % 2 == 0 { 9. } else { 4.3 }
+                })
+                .collect();
+            if filled {
+                // One fan avoids antialiasing seams along the internal edges.
+                let mut fill = egui::Mesh::default();
+                fill.colored_vertex(c, ink);
+                for &point in &points {
+                    fill.colored_vertex(point, ink);
+                }
+                for i in 1..=10 {
+                    fill.add_triangle(0, i, i % 10 + 1);
+                }
+                p.add(egui::Shape::mesh(fill));
+            }
+            p.add(egui::Shape::closed_line(points, pen));
+        }
+        Icon::Key => {
+            p.circle_stroke(c + vec2(3., -3.), 4.5, pen);
+            p.circle_filled(c + vec2(4., -4.), 1., ink);
+            path(&[
+                (-1., -1.),
+                (-8., 6.),
+                (-8., 8.),
+                (-4., 8.),
+                (-4., 5.),
+                (-2., 5.),
+                (2., 1.),
+            ]);
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 5.9, pen);
+            p.circle_stroke(c, 2., pen);
+            for i in 0..8 {
+                let v = egui::Vec2::angled(std::f32::consts::FRAC_PI_4 * i as f32);
+                p.line_segment([c + v * 5.8, c + v * 8.3], (2., ink));
+            }
+        }
+        Icon::More => {
+            for x in [-6., 0., 6.] {
+                p.circle_filled(c + vec2(x, 0.), 1.6, ink);
+            }
+        }
+        Icon::SplitRight | Icon::SplitBelow => {
+            outline(p, Rect::from_center_size(c, vec2(18., 16.)), 1, ink, 1.5);
+            if matches!(which, Icon::SplitRight) {
+                path(&[(0., -7.), (0., 7.)]);
+            } else {
+                path(&[(-8., 0.), (8., 0.)]);
+            }
+        }
+        Icon::Edit => path(&[
+            (-7., 7.),
+            (-6., 3.),
+            (4., -7.),
+            (7., -4.),
+            (-3., 6.),
+            (-7., 7.),
+            (-6., 3.),
+            (-3., 6.),
+        ]),
+        Icon::Enter => path(&[
+            (6., -5.),
+            (6., 1.),
+            (-5., 1.),
+            (-2., -2.),
+            (-5., 1.),
+            (-2., 4.),
+        ]),
+    }
+}
+
+fn control(ui: &Ui, r: Rect, id: impl std::hash::Hash, label: &str, enabled: bool) -> Response {
+    let resp = ui.interact(
+        r,
+        ui.make_persistent_id(id),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled && ui.is_enabled(), label));
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn button(
+    ui: &Ui,
+    r: Rect,
+    label: &str,
+    glyph: Option<Icon>,
+    primary: bool,
+    enabled: bool,
+) -> Response {
+    let resp = control(ui, r, ("host-button", label), label, enabled);
+    let p = ui.painter();
+    let hover = resp.hovered() && enabled;
+    let (fill, ink) = if !enabled {
+        (PANEL, MUTED)
+    } else if primary {
+        (
+            if hover {
+                Color32::from_rgb(0xff, 0xc8, 0xa0)
+            } else {
+                ACCENT
+            },
+            ON_ACCENT,
+        )
+    } else {
+        (if hover { SELECTED } else { PANEL }, TEXT)
+    };
+    p.rect_filled(r, 6, fill);
+    if !primary || !enabled {
+        outline(p, r, 6, if enabled { ACCENT } else { BORDER }, 1.);
+    }
+    if resp.has_focus() {
+        outline(p, r.expand(3.), 7, ACCENT, 2.);
+    }
+    let font = FontId::proportional(16.);
+    let w = p.layout_no_wrap(label.into(), font.clone(), ink).size().x;
+    let extra = if glyph.is_some() { 28. } else { 0. };
+    let x = r.center().x - (w + extra) * 0.5;
+    let after = matches!(glyph, Some(Icon::Enter));
+    if let Some(g) = glyph {
+        icon(
+            p,
+            pos2(x + if after { w + 18. } else { 9. }, r.center().y),
+            g,
+            ink,
+        );
+    }
+    p.text(
+        pos2(x + if after { 0. } else { extra }, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        ink,
+    );
+    resp
+}
+
+fn drag(resp: &Response, h: &HostRow, origin: HostDragOrigin) {
+    if resp.drag_started() {
+        resp.dnd_set_drag_payload(HostDrag(h.id.clone(), origin));
+    }
+    if resp.dragged()
+        && let Some(ptr) = resp.interact_pointer_pos()
+    {
+        resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let painter = resp.ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            resp.id.with("drag"),
+        ));
+        let r = Rect::from_min_size(ptr + vec2(12., 14.), vec2(178., 34.));
+        painter.rect_filled(r, 6, SELECTED);
+        outline(&painter, r, 6, ACCENT, 1.);
+        text(
+            &painter,
+            r.shrink2(vec2(10., 0.)),
+            &h.alias,
+            FontId::monospace(14.),
+            TEXT,
+        );
+    }
+}
+
+fn host_menu(ui: &mut Ui, h: &HostRow, action: &mut Option<HostAction>) {
+    ui.set_min_width(150.);
+    if ui.button("Edit").clicked() {
+        *action = Some(HostAction::Edit(h.id.clone()));
+        ui.close();
+    }
+    if ui.button("Copy address").clicked() {
+        ui.ctx().copy_text(h.address.clone());
+        ui.close();
+    }
+    if ui.button("Duplicate").clicked() {
+        *action = Some(HostAction::Duplicate(h.id.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Remove").clicked() {
+        *action = Some(HostAction::Delete(h.id.clone()));
+        ui.close();
+    }
+}
+
+fn nav(
+    ui: &Ui,
+    r: Rect,
+    title: &str,
+    glyph: Icon,
+    selected: bool,
+    count: Option<usize>,
+) -> Response {
+    let resp = control(ui, r, ("nav", title), title, true);
+    let p = ui.painter();
+    if selected || resp.hovered() {
+        p.rect_filled(r, 6, if selected { SELECTED } else { HOVER });
+    }
+    if resp.has_focus() {
+        outline(p, r, 6, ACCENT, 2.);
+    }
+    icon(p, r.left_center() + vec2(23., 0.), glyph, TEXT);
+    text(
+        p,
+        col(r, 50., r.width() - 84.),
+        title,
+        FontId::proportional(16.),
+        TEXT,
+    );
+    if let Some(n) = count {
+        p.text(
+            r.right_center() - vec2(14., 0.),
+            Align2::RIGHT_CENTER,
+            n,
+            FontId::proportional(16.),
+            TEXT,
+        );
+    }
+    resp
+}
+
+impl HostsView {
+    pub fn sidebar(&mut self, ui: &mut Ui, hosts: &[HostRow]) -> Option<HostAction> {
+        let r = ui.available_rect_before_wrap();
+        let p = ui.painter();
+        p.rect_filled(r, 0, PANEL);
+        p.vline(r.right() - 0.5, r.y_range(), (1., BORDER));
+        let content = r.shrink2(vec2(10., 0.));
+        let bottom = (r.height() - 99.).max(0.);
+        p.hline(content.shrink(6.).x_range(), r.top() + bottom, (1., BORDER));
+        let mut action = None;
+        if nav(
+            ui,
+            band(content, bottom + 5., CONTROL),
+            "Key manager",
+            Icon::Key,
+            false,
+            None,
+        )
+        .clicked()
+        {
+            action = Some(HostAction::Keys);
+        }
+        if nav(
+            ui,
+            band(content, bottom + 49., CONTROL),
+            "Settings",
+            Icon::Gear,
+            false,
+            None,
+        )
+        .clicked()
+        {
+            action = Some(HostAction::Settings);
+        }
+
+        let mut tree = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("host-nav")
+                .max_rect(band(content, 0., bottom)),
+        );
+        tree.shrink_clip_rect(band(content, 0., bottom));
+        tree.spacing_mut().item_spacing.y = 0.;
+        egui::ScrollArea::vertical()
+            .id_salt("group-scroll")
+            .auto_shrink([false, false])
+            .show(&mut tree, |ui| {
+                ui.add_space(24.);
+                let starred = hosts.iter().filter(|h| h.starred).count();
+                for (title, glyph, filter, count) in [
+                    ("All hosts", Icon::List, Filter::All, Some(hosts.len())),
+                    ("Starred", Icon::Star(false), Filter::Starred, Some(starred)),
+                    ("Recent", Icon::Recent, Filter::Recent, None),
+                ] {
+                    let (_, r) = ui.allocate_space(vec2(ui.available_width(), CONTROL));
+                    if nav(ui, r, title, glyph, self.filter == filter, count).clicked() {
+                        self.filter = filter;
+                        self.search.clear();
+                        self.last_index = None;
+                        self.key_selection = false;
+                        action = Some(HostAction::Hosts);
+                    }
+                }
+                ui.add_space(18.);
+                let (_, heading) = ui.allocate_space(vec2(ui.available_width(), 59.));
+                let heading = heading.shrink2(vec2(10., 0.));
+                ui.painter()
+                    .hline(heading.x_range(), heading.top(), (1., BORDER));
+                text(
+                    ui.painter(),
+                    heading,
+                    "G R O U P S",
+                    FontId::proportional(13.),
+                    TEXT,
+                );
+                let add = control(
+                    ui,
+                    col(heading, heading.width() - 18., 27.),
+                    "add-group",
+                    "Add group",
+                    true,
+                )
+                .on_hover_text("Add group");
+                icon(
+                    ui.painter(),
+                    add.rect.center(),
+                    Icon::Add,
+                    if add.hovered() { ACCENT } else { TEXT },
+                );
+                if add.clicked() {
+                    action = Some(HostAction::NewGroup);
+                }
+
+                // A direct list, not a path parser: slashes do not create subgroups.
+                let mut groups: std::collections::BTreeMap<&str, Vec<&HostRow>> = self
+                    .groups
+                    .iter()
+                    .map(|name| (name.as_str(), Vec::new()))
+                    .collect();
+                for h in hosts {
+                    groups.entry(&h.group).or_default().push(h);
+                }
+                // Preserve the saved order, then show otherwise unlisted groups
+                // (including the implicit "Ungrouped" bucket).
+                let ordered: Vec<_> = self
+                    .groups
+                    .iter()
+                    .filter_map(|name| groups.remove_entry(name.as_str()))
+                    .collect();
+                for (name, mut members) in ordered.into_iter().chain(groups) {
+                    let display = if name.is_empty() { "Ungrouped" } else { name };
+                    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 42.));
+                    let open = self.expanded.contains(name);
+                    if ui.is_rect_visible(r) {
+                        let count = ui.painter().layout_no_wrap(
+                            members.len().to_string(),
+                            FontId::proportional(16.),
+                            TEXT,
+                        );
+                        let end_width = (count.size().x + 23.).max(42.);
+                        let expand = control(
+                            ui,
+                            col(r, 0., 32.),
+                            ("expand", name),
+                            "Show hosts",
+                            !members.is_empty(),
+                        );
+                        let pick = control(
+                            ui,
+                            col(r, 32., r.width() - end_width - 24.),
+                            ("group", name),
+                            display,
+                            true,
+                        )
+                        .on_hover_text(display);
+                        let active = matches!(&self.filter,Filter::Group(g) if g==name);
+                        let p = ui.painter();
+                        if active || pick.hovered() || expand.hovered() {
+                            p.rect_filled(r, 6, if active { SELECTED } else { HOVER });
+                        }
+                        if pick.has_focus() || expand.has_focus() {
+                            outline(p, r, 6, ACCENT, 2.);
+                        }
+                        if !members.is_empty() {
+                            icon(p, expand.rect.center(), Icon::Expand(open), MUTED);
+                        }
+                        icon(p, r.left_center() + vec2(48., 0.), Icon::Folder, TEXT);
+                        text(
+                            p,
+                            col(r, 68., r.width() - 68. - end_width),
+                            display,
+                            FontId::proportional(16.),
+                            TEXT,
+                        );
+                        if expand.clicked() && !members.is_empty() {
+                            if open {
+                                self.expanded.remove(name);
+                            } else {
+                                self.expanded.insert(name.into());
+                            }
+                        }
+                        if pick.clicked() {
+                            self.filter = Filter::Group(name.into());
+                            self.search.clear();
+                            self.last_index = None;
+                            self.key_selection = false;
+                            action = Some(HostAction::Hosts);
+                        }
+                        let more = control(
+                            ui,
+                            col(r, r.width() - end_width + 8., end_width - 8.),
+                            ("group-options", name),
+                            "Group options",
+                            !name.is_empty(),
+                        );
+                        if !name.is_empty()
+                            && (more.hovered() || more.has_focus() || pick.hovered())
+                        {
+                            icon(p, more.rect.center(), Icon::More, ACCENT);
+                        } else {
+                            p.galley(
+                                r.right_center() - vec2(14. + count.size().x, count.size().y / 2.),
+                                count,
+                                TEXT,
+                            );
+                        }
+                        if !name.is_empty() {
+                            let mut group_menu = |ui: &mut Ui| {
+                                if ui.button("Rename group").clicked() {
+                                    action = Some(HostAction::RenameGroup(name.into()));
+                                    ui.close();
+                                }
+                                if ui.button("Remove group").clicked() {
+                                    action = Some(HostAction::DeleteGroup(name.into()));
+                                    ui.close();
+                                }
+                            };
+                            egui::Popup::menu(&more).show(&mut group_menu);
+                            pick.context_menu(group_menu);
+                        }
+                    }
+                    if !open || members.is_empty() {
+                        continue;
+                    }
+                    // Reserve the entire branch but build widgets only within
+                    // the visible slice, just as show_rows does for the table.
+                    const MEMBER_HEIGHT: f32 = 34.;
+                    let (_, branch) = ui.allocate_space(vec2(
+                        ui.available_width(),
+                        members.len() as f32 * MEMBER_HEIGHT,
+                    ));
+                    if !ui.is_rect_visible(branch) {
+                        continue;
+                    }
+                    let clip = branch.intersect(ui.clip_rect());
+                    let start = ((clip.top() - branch.top()) / MEMBER_HEIGHT).floor() as usize;
+                    let end = ((clip.bottom() - branch.top()) / MEMBER_HEIGHT).ceil() as usize;
+                    members.sort_by_key(|h| !h.starred);
+                    for (i, h) in members.into_iter().enumerate().take(end).skip(start) {
+                        let r = band(branch, i as f32 * MEMBER_HEIGHT, MEMBER_HEIGHT);
+                        let r = col(r, 28., r.width() - 28.);
+                        let resp = ui
+                            .interact(
+                                r,
+                                ui.make_persistent_id(("tree-host", &h.id)),
+                                Sense::click_and_drag(),
+                            )
+                            .on_hover_ui(|ui| {
+                                ui.label(&h.alias);
+                                ui.monospace(&h.address);
+                                ui.label("Drag to a terminal");
+                            });
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(WidgetType::SelectableLabel, true, &h.alias)
+                        });
+                        drag(&resp, h, HostDragOrigin::Tree);
+                        let selected = self.selected() == Some(&h.id);
+                        let p = ui.painter();
+                        if selected || resp.hovered() {
+                            p.rect_filled(r, 5, if selected { SELECTED } else { HOVER });
+                        }
+                        let dot = r.left_center() + vec2(17., 0.);
+                        if h.connected {
+                            p.circle_filled(dot, 4., CONNECTED);
+                        } else {
+                            p.circle_stroke(dot, 3., (1., MUTED));
+                        }
+                        text(
+                            p,
+                            col(r, 33., r.width() - 44.),
+                            &h.alias,
+                            FontId::monospace(15.),
+                            TEXT,
+                        );
+                        if resp.clicked() {
+                            self.filter = Filter::Group(name.into());
+                            self.search.clear();
+                            self.selected = Some(h.id.clone());
+                            self.last_index = None;
+                            self.key_selection = false;
+                            action = Some(if resp.double_clicked() {
+                                HostAction::Connect(h.id.clone())
+                            } else {
+                                HostAction::Hosts
+                            });
+                        }
+                    }
+                }
+            });
+        action
+    }
+}
+
+/// Widths are shared by the pinned header and the scrolling body.
+/// The last-used column has a real floor; take the shortfall from Alias/Group.
+fn columns(r: Rect, viewport: f32) -> [Rect; 6] {
+    let area = (r.width() - 100.).max(0.);
+    let weights = if area < 190. {
+        [1., 0., 0., 0., 0., 0.]
+    } else if area < 430. {
+        [0.43, 0.57, 0., 0., 0., 0.]
+    } else if viewport < 960. || area < 510. {
+        [0.31, 0.36, 0.19, 0.14, 0., 0.]
+    } else if viewport < 1100. || area < 650. {
+        [0.25, 0.26, 0.16, 0.12, 0.21, 0.]
+    } else {
+        [0.22, 0.24, 0.16, 0.12, 0.18, 0.08]
+    };
+    let mut widths = weights.map(|v| area * v);
+    if widths[5] > 0. && widths[5] < 100. {
+        let missing = 100. - widths[5];
+        widths[0] -= missing * 0.5;
+        widths[4] -= missing * 0.5;
+        widths[5] = 100.;
+    }
+    let mut x = 64.;
+    widths.map(|w| {
+        let cell = col(r, x + 6., w - 10.);
+        x += w;
+        cell
+    })
+}
+
+fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
+    let id = ui.make_persistent_id("host-search");
+    let p = ui.painter().clone();
+    p.rect_filled(r, 6, PANEL);
+    icon(&p, r.left_center() + vec2(23., 0.), Icon::Search, TEXT);
+    let has_hint = r.width() >= 410. && query.is_empty();
+    let reserve = if has_hint { 99. } else { 44. };
+    // The entire search field acts as one control, including its painted
+    // magnifier and keycap. The clear target is independent.
+    let field = ui
+        .interact(
+            col(r, 0., r.width() - if query.is_empty() { 0. } else { 44. }),
+            id.with("surface"),
+            Sense::click() - Sense::focusable_noninteractive(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Text);
+    let response = ui.place(
+        col(r, 47., r.width() - 47. - reserve),
+        egui::TextEdit::singleline(query)
+            .id(id)
+            .frame(false)
+            .desired_width(f32::INFINITY)
+            .font(FontId::proportional(16.))
+            .hint_text(if r.width() < 350. {
+                "Search"
+            } else {
+                "Search alias, address or user"
+            })
+            .vertical_align(egui::Align::Center),
+    );
+    let mut changed = response.changed();
+    if (focus || field.clicked()) && ui.is_enabled() {
+        response.request_focus();
+    }
+    // egui removes focus on Escape before a single-line editor is painted.
+    if ui.is_enabled()
+        && (response.has_focus() || response.lost_focus())
+        && ui.input(|i| i.key_pressed(Key::Escape))
+    {
+        query.clear();
+        changed = true;
+        response.surrender_focus();
+    }
+    if response.has_focus() {
+        outline(&p, r, 6, ACCENT, 2.);
+    } else {
+        outline(&p, r, 6, MUTED.gamma_multiply(0.55), 1.);
+    }
+    if has_hint && query.is_empty() {
+        let k = Rect::from_center_size(r.right_center() - vec2(60., 0.), vec2(82., 26.));
+        p.rect_filled(k, 4, HOVER);
+        outline(&p, k, 4, BORDER, 1.);
+        p.text(
+            k.center(),
+            Align2::CENTER_CENTER,
+            "Space F",
+            FontId::monospace(13.),
+            MUTED,
+        );
+    } else if !query.is_empty() {
+        let clear = control(
+            ui,
+            col(r, r.width() - 44., 44.),
+            "clear-query",
+            "Clear search",
+            true,
+        );
+        icon(
+            &p,
+            clear.rect.center(),
+            Icon::Clear,
+            if clear.hovered() { ACCENT } else { TEXT },
+        );
+        if clear.clicked() {
+            query.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn footer(ui: &Ui, r: Rect, h: &HostRow, target: Option<&str>) -> Option<HostAction> {
+    let p = ui.painter();
+    p.rect_filled(r, 5, PANEL);
+    p.hline(r.x_range(), r.top(), (1., BORDER));
+    p.hline(r.x_range(), r.bottom(), (1., BORDER));
+    let compact = r.width() < 745.;
+    let tiny = r.width() < 485.;
+    let tight = r.width() < 310.;
+    let mut end = r.width() - if tight { 6. } else { 10. };
+    let edit_width = if tight {
+        56.
+    } else if tiny {
+        64.
+    } else {
+        101.
+    };
+    let split_width = if tight {
+        60.
+    } else if tiny {
+        68.
+    } else {
+        102.
+    };
+    let connect_width = if tight {
+        r.width() - 140.
+    } else if tiny {
+        89.
+    } else {
+        140.
+    };
+    let mut next = |w: f32| {
+        let a = col(band(r, (r.height() - CONTROL) / 2., CONTROL), end - w, w);
+        end -= w + if tiny { 6. } else { 14. };
+        a
+    };
+    let mut action = None;
+    if button(
+        ui,
+        next(edit_width),
+        "Edit",
+        (!tiny).then_some(Icon::Edit),
+        false,
+        true,
+    )
+    .clicked()
+    {
+        action = Some(HostAction::Edit(h.id.clone()));
+    }
+    let hint = target
+        .map(|t| format!("Split the active pane: {t}"))
+        .unwrap_or_else(|| "Open a session first".into());
+    if compact {
+        let split = button(
+            ui,
+            next(split_width),
+            "Split",
+            (!tiny).then_some(Icon::SplitRight),
+            false,
+            target.is_some(),
+        )
+        .on_hover_text(hint);
+        if target.is_some() {
+            egui::Popup::menu(&split).show(|ui| {
+                if ui.button("Split right").clicked() {
+                    action = Some(HostAction::SplitRight(h.id.clone()));
+                    ui.close();
+                }
+                if ui.button("Split below").clicked() {
+                    action = Some(HostAction::SplitBelow(h.id.clone()));
+                    ui.close();
+                }
+            });
+        }
+    } else {
+        if button(
+            ui,
+            next(165.),
+            "Split below",
+            Some(Icon::SplitBelow),
+            false,
+            target.is_some(),
+        )
+        .on_hover_text(&hint)
+        .clicked()
+            && target.is_some()
+        {
+            action = Some(HostAction::SplitBelow(h.id.clone()));
+        }
+        if button(
+            ui,
+            next(156.),
+            "Split right",
+            Some(Icon::SplitRight),
+            false,
+            target.is_some(),
+        )
+        .on_hover_text(hint)
+        .clicked()
+            && target.is_some()
+        {
+            action = Some(HostAction::SplitRight(h.id.clone()));
+        }
+    }
+    if button(
+        ui,
+        next(connect_width),
+        "Connect",
+        (!tiny).then_some(Icon::Enter),
+        true,
+        true,
+    )
+    .clicked()
+    {
+        action = Some(HostAction::Connect(h.id.clone()));
+    }
+    if !tight {
+        let label = col(r, 13., end - 16.);
+        text(p, label, &h.alias, FontId::monospace(18.), TEXT);
+        ui.interact(
+            label,
+            ui.make_persistent_id("selected-host"),
+            Sense::hover(),
+        )
+        .on_hover_text(&h.alias);
+    }
+    action
+}
+
+fn table_row(
+    ui: &Ui,
+    r: Rect,
+    host: &HostRow,
+    selected: bool,
+    keyboard: bool,
+    now: u64,
+) -> (bool, Option<HostAction>) {
+    let p = ui.painter();
+    let mut action = None;
+    let hit = ui.interact(
+        col(r, 36., r.width() - 72.),
+        ui.make_persistent_id(("row", &host.id)),
+        Sense::click_and_drag(),
+    );
+    let status = if host.connected {
+        "Connected"
+    } else {
+        "Not connected"
+    };
+    hit.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            format!("{} · {} · {}", host.alias, host.address, status),
+        )
+    });
+    let star = control(
+        ui,
+        col(r, 0., 36.),
+        ("star", &host.id),
+        if host.starred {
+            "Remove star"
+        } else {
+            "Star host"
+        },
+        true,
+    );
+    let opts = control(
+        ui,
+        col(r, r.width() - 36., 36.),
+        ("more", &host.id),
+        "Host options",
+        true,
+    );
+    let highlight = r.expand2(vec2(5., 0.));
+    if selected || hit.hovered() || star.hovered() || opts.hovered() {
+        p.rect_filled(highlight, 3, if selected { SELECTED } else { HOVER });
+    }
+    if selected {
+        p.rect_filled(col(highlight, 0., 3.), 1, ACCENT);
+        if keyboard {
+            outline(p, highlight, 3, ACCENT, 2.);
+        }
+    }
+    p.hline(r.x_range(), r.bottom(), (1., BORDER));
+    icon(
+        p,
+        star.rect.center(),
+        Icon::Star(host.starred),
+        if host.starred || star.hovered() {
+            ACCENT
+        } else {
+            MUTED
+        },
+    );
+    if star.clicked() {
+        action = Some(HostAction::ToggleStar(host.id.clone()));
+    }
+    if host.connected {
+        p.circle_filled(r.left_center() + vec2(51., 0.), 5.5, CONNECTED);
+    }
+    let port = host
+        .port
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "22".into());
+    let age = last_used(host, now);
+    let values = [
+        &host.alias,
+        &host.address,
+        &host.user,
+        &port,
+        &host.group,
+        &age,
+    ];
+    for (i, cell) in columns(r, ui.ctx().content_rect().width())
+        .into_iter()
+        .enumerate()
+    {
+        let value = values[i];
+        let font = if matches!(i, 0 | 1 | 3) {
+            FontId::monospace(16.)
+        } else {
+            FontId::proportional(16.)
+        };
+        text(
+            p,
+            cell,
+            if value.is_empty() { "—" } else { value },
+            font,
+            TEXT,
+        );
+    }
+    icon(
+        p,
+        opts.rect.center(),
+        Icon::More,
+        if opts.hovered() { ACCENT } else { TEXT },
+    );
+    if star.has_focus() {
+        outline(p, star.rect.shrink(2.), 5, ACCENT, 2.);
+    }
+    if opts.has_focus() {
+        outline(p, opts.rect.shrink(2.), 5, ACCENT, 2.);
+    }
+    let picked = hit.clicked() || hit.drag_started() || opts.clicked() || hit.secondary_clicked();
+    if hit.double_clicked() {
+        action = Some(HostAction::Connect(host.id.clone()));
+    }
+    drag(&hit, host, HostDragOrigin::Table);
+    hit.context_menu(|ui| host_menu(ui, host, &mut action));
+    egui::Popup::menu(&opts).show(|ui| host_menu(ui, host, &mut action));
+    hit.on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_ui(|ui| {
+            ui.label(format!("{} · {status}", host.alias));
+            ui.monospace(&host.address);
+            if !host.user.is_empty() {
+                ui.label(format!("User: {}", host.user));
+            }
+            ui.label(format!("Port: {port}"));
+            if !host.group.is_empty() {
+                ui.label(format!("Group: {}", host.group));
+            }
+        });
+    (picked, action)
+}
+
+impl HostsView {
+    pub fn table(&mut self, ui: &mut Ui, hosts: &[HostRow]) -> Option<HostAction> {
+        let bounds = ui.available_rect_before_wrap();
+        let viewport = ui.ctx().content_rect().width();
+        let short = bounds.height() < 520.;
+        let padding = if bounds.width() < 700. { 16. } else { 36. };
+        let r = bounds.shrink2(vec2(padding, 0.));
+        if r.width() < 200. {
+            return None;
+        }
+        let p = ui.painter().clone();
+        p.rect_filled(bounds, 0, BG);
+        let mut action = None;
+        let head = band(r, if short { 8. } else { 28. }, CONTROL);
+        let add_width = if r.width() < 275. { 115. } else { 145. };
+        let title = egui::RichText::new("Hosts").size(32.).strong().color(TEXT);
+        ui.place(
+            col(head, 0., 118_f32.min(r.width() - add_width - 5.)),
+            egui::Label::new(title).selectable(false),
+        );
+        if button(
+            ui,
+            col(head, r.width() - add_width, add_width),
+            "Add host",
+            Some(Icon::Add),
+            true,
+            true,
+        )
+        .clicked()
+        {
+            action = Some(HostAction::NewHost);
+        }
+        let search = band(r, if short { 60. } else { 96. }, CONTROL);
+        let allow_keys = ui.is_enabled()
+            && !self.focus_search
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.focused().is_none())
+            && ui.input(|i| i.focused);
+        if search_box(
+            ui,
+            search,
+            &mut self.search,
+            std::mem::take(&mut self.focus_search),
+        ) {
+            self.last_index = None;
+            self.key_selection = false;
+        }
+        let header = band(
+            r,
+            if short { 110. } else { 156. },
+            if short { 32. } else { 48. },
+        );
+        for (cell, title) in columns(header, viewport).into_iter().zip([
+            "Alias",
+            "Address",
+            "User",
+            "Port",
+            "Group",
+            "Last used",
+        ]) {
+            text(&p, cell, title, FontId::proportional(15.), TEXT);
+        }
+        p.hline(header.x_range(), header.bottom(), (1., BORDER));
+        let foot_h = if short { 54. } else { 76. };
+        let foot = band(
+            r,
+            r.height() - foot_h - if short { 8. } else { 26. },
+            foot_h,
+        )
+        .expand2(vec2(6., 0.));
+        let area = Rect::from_min_max(
+            pos2(r.left() - 6., header.bottom()),
+            pos2(r.right() + 6., foot.top() - 8.),
+        );
+        let rows = self.visible(hosts);
+        if rows.is_empty() {
+            if area.height() > CONTROL {
+                let (label, width) = if hosts.is_empty() {
+                    ("Add your first host", 200.)
+                } else if !self.search.trim().is_empty() {
+                    ("Clear search", 156.)
+                } else {
+                    ("Show all hosts", 166.)
+                };
+                let rect = Rect::from_center_size(area.center(), vec2(width, CONTROL));
+                if button(ui, rect, label, None, true, true).clicked() {
+                    if hosts.is_empty() {
+                        action = Some(HostAction::NewHost);
+                    } else if !self.search.trim().is_empty() {
+                        self.search.clear();
+                    } else {
+                        self.filter = Filter::All;
+                    }
+                }
+            }
+            return action;
+        }
+
+        let mut current = rows
+            .iter()
+            .position(|h| self.selected() == Some(&h.id))
+            .unwrap_or_default();
+        let mut jump = self.last_index != Some(current);
+        if allow_keys {
+            let page = ((area.height() / ROW).floor() as isize - 1).max(1);
+            for (key, delta) in [
+                (Key::ArrowDown, 1isize),
+                (Key::ArrowUp, -1),
+                (Key::PageDown, page),
+                (Key::PageUp, -page),
+                (Key::Home, -(rows.len() as isize)),
+                (Key::End, rows.len() as isize),
+            ] {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                    current = current.saturating_add_signed(delta).min(rows.len() - 1);
+                    self.selected = Some(rows[current].id.clone());
+                    self.key_selection = true;
+                    jump = true;
+                }
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                action = Some(HostAction::Connect(rows[current].id.clone()));
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if area.is_positive() {
+            let mut body = ui.new_child(egui::UiBuilder::new().id_salt("host-body").max_rect(area));
+            body.shrink_clip_rect(area);
+            body.spacing_mut().item_spacing.y = 0.;
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("host-scroll")
+                .auto_shrink([false, false]);
+            if jump {
+                let y = (current as f32) * ROW;
+                let visible = area.height();
+                if y < self.offset {
+                    scroll = scroll.vertical_scroll_offset(y);
+                } else if y + ROW > self.offset + visible {
+                    scroll = scroll.vertical_scroll_offset((y + ROW - visible).max(0.));
+                }
+            }
+            let result = scroll.show_rows(&mut body, ROW, rows.len(), |ui, range| {
+                for i in range {
+                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), ROW));
+                    let (picked, act) = table_row(
+                        ui,
+                        row.shrink2(vec2(6., 0.)),
+                        rows[i],
+                        i == current,
+                        self.key_selection,
+                        now,
+                    );
+                    if picked {
+                        current = i;
+                        self.key_selection = false;
+                        self.selected = Some(rows[i].id.clone());
+                    }
+                    if act.is_some() {
+                        action = act;
+                    }
+                }
+            });
+            self.offset = result.state.offset.y;
+        }
+        self.last_index = Some(current);
+        footer(ui, foot, rows[current], self.split_target.as_deref()).or(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(id: &str, group: &str, last_used: Option<u64>) -> HostRow {
+        HostRow {
+            id: id.into(),
+            alias: id.into(),
+            group: group.into(),
+            last_used,
+            ..HostRow::default()
+        }
+    }
+
+    fn names<'a>(v: &mut HostsView, hosts: &'a [HostRow]) -> Vec<&'a str> {
+        v.visible(hosts)
+            .into_iter()
+            .map(|h| h.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn stars_move_to_top_without_changing_selection_or_triggering_connect() {
+        let mut rows = vec![
+            host("a", "", None),
+            host("b", "", None),
+            host("c", "", None),
+        ];
+        let mut view = HostsView::default();
+        view.select("b");
+        rows[2].starred = true;
+        assert_eq!(names(&mut view, &rows), ["c", "a", "b"]);
+        assert_eq!(view.selected(), Some("b"));
+        view.filter = Filter::Starred;
+        assert_eq!(names(&mut view, &rows), ["c"]);
+        assert_eq!(view.selected(), Some("c"));
+        rows[2].starred = false;
+        assert!(names(&mut view, &rows).is_empty());
+        assert_eq!(view.selected(), None);
+    }
+
+    #[test]
+    fn flat_groups_filter_before_case_insensitive_search() {
+        let mut rows = vec![
+            host("Máquina", "A", None),
+            host("Вена", "A", None),
+            host("peer", "AB", None),
+        ];
+        rows[0].address = "Node.example".into();
+        rows[1].user = "Deploy".into();
+        rows[2].user = "Deploy".into();
+        let mut view = HostsView {
+            filter: Filter::Group("A".into()),
+            ..Default::default()
+        };
+        for (query, expected) in [(" вЕНА ", "Вена"), ("DEPLOY", "Вена"), ("node.", "Máquina")]
+        {
+            view.search = query.into();
+            assert_eq!(names(&mut view, &rows), [expected]);
+        }
+        view.search = "no matches".into();
+        assert!(names(&mut view, &rows).is_empty());
+        assert!(view.selected().is_none());
+    }
+
+    #[test]
+    fn recent_excludes_never_connected_hosts_and_sorts_by_time() {
+        let rows = [
+            host("a", "", Some(20)),
+            host("b", "", None),
+            host("c", "", Some(80)),
+        ];
+        let mut v = HostsView {
+            filter: Filter::Recent,
+            ..Default::default()
+        };
+        assert_eq!(names(&mut v, &rows), ["c", "a"]);
+        assert_eq!(last_used(&rows[1], 100), "Never");
+        assert_eq!(last_used(&rows[0], 100), "1m ago");
+        assert_eq!(last_used(&rows[2], 10), "Now");
+        assert_eq!(last_used(&rows[2], 90_000), "Yesterday");
+    }
+
+    #[derive(Default)]
+    struct Screen {
+        view: HostsView,
+        ctx: egui::Context,
+        labels: Vec<(String, Pos2)>,
+        shapes: usize,
+        height: Option<f32>,
+        side_width: Option<f32>,
+    }
+
+    impl Screen {
+        fn frame(
+            &mut self,
+            width: f32,
+            hosts: &[HostRow],
+            events: Vec<egui::Event>,
+        ) -> Option<HostAction> {
+            let mut action = None;
+            let output = self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        vec2(width, self.height.unwrap_or(640.)),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    if width >= 960. || self.side_width.is_some() {
+                        egui::SidePanel::left("hosts")
+                            .frame(egui::Frame::NONE)
+                            .exact_width(self.side_width.unwrap_or(264.))
+                            .show(ctx, |ui| {
+                                action = self.view.sidebar(ui, hosts);
+                            });
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            action = self.view.table(ui, hosts).or(action.take());
+                        });
+                },
+            );
+            self.shapes = output.shapes.len();
+            self.labels = output
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        let p = t.pos + t.galley.size() * 0.5;
+                        if s.clip_rect.contains(p) {
+                            return Some((t.galley.text().to_owned(), p));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            action
+        }
+
+        fn has(&self, label: &str) -> bool {
+            self.labels.iter().any(|(s, _)| s == label)
+        }
+
+        fn point(&self, label: &str) -> Pos2 {
+            self.labels
+                .iter()
+                .find(|(t, _)| t == label)
+                .map(|p| p.1)
+                .unwrap_or_else(|| panic!("missing {label}: {:?}", self.labels))
+        }
+
+        fn mouse(&mut self, hosts: &[HostRow], pos: Pos2, pressed: bool) -> Option<HostAction> {
+            self.frame(
+                self.ctx.content_rect().width(),
+                hosts,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        }
+
+        fn click(&mut self, hosts: &[HostRow], pos: Pos2) -> Option<HostAction> {
+            self.mouse(hosts, pos, true);
+            self.mouse(hosts, pos, false)
+        }
+    }
+
+    #[test]
+    fn selecting_a_row_releases_search_for_space_commands() {
+        let rows = [host("first", "Lab", None), host("second", "Lab", None)];
+        let mut screen = Screen::default();
+        screen.view.focus_search();
+        screen.frame(1440., &rows, vec![]);
+        assert!(screen.ctx.wants_keyboard_input());
+        screen.frame(1440., &rows, vec![egui::Event::Text("se".into())]);
+        assert_eq!(screen.view.search, "se");
+        let row = screen.point("second");
+        screen.click(&rows, row);
+        assert_eq!(screen.view.selected(), Some("second"));
+        assert!(!screen.ctx.wants_keyboard_input());
+    }
+
+    #[test]
+    fn actual_clicks_select_star_and_split_independently() {
+        let rows = [host("first", "Lab", None), host("second", "Lab", None)];
+        let mut screen = Screen::default();
+        screen.frame(1440., &rows, vec![]);
+        let row = screen.point("second");
+        assert_eq!(screen.click(&rows, row), None);
+        assert_eq!(screen.view.selected(), Some("second"));
+        let star = pos2(264. + 36. + 18., screen.point("first").y);
+        assert_eq!(
+            screen.click(&rows, star),
+            Some(HostAction::ToggleStar("first".into()))
+        );
+        assert_eq!(screen.view.selected(), Some("second"));
+        assert_eq!(screen.click(&rows, screen.point("Split right")), None);
+        screen.view.set_split_target(Some("first".into()));
+        screen.frame(1440., &rows, vec![]);
+        assert_eq!(
+            screen.click(&rows, screen.point("Split right")),
+            Some(HostAction::SplitRight("second".into()))
+        );
+    }
+
+    #[test]
+    fn drags_carry_the_host_id_and_identify_their_source() {
+        let rows = [host("first", "Lab", None), host("second", "Lab", None)];
+        for sidebar in [false, true] {
+            let mut s = Screen::default();
+            s.frame(1440., &rows, vec![]);
+            if sidebar {
+                let expand = pos2(26., s.point("Lab").y);
+                s.click(&rows, expand);
+                s.frame(1440., &rows, vec![]);
+            }
+            let pos = s.point("second");
+            assert_eq!(pos.x < 264., sidebar);
+            assert_eq!(s.mouse(&rows, pos, true), None);
+            assert_eq!(
+                s.frame(
+                    1440.,
+                    &rows,
+                    vec![egui::Event::PointerMoved(pos + vec2(65., 12.))]
+                ),
+                None
+            );
+            let payload = egui::DragAndDrop::payload::<HostDrag>(&s.ctx);
+            let origin = if sidebar {
+                HostDragOrigin::Tree
+            } else {
+                HostDragOrigin::Table
+            };
+            assert_eq!(payload.as_deref(), Some(&HostDrag("second".into(), origin)));
+        }
+    }
+
+    #[test]
+    fn responsive_columns_keep_actions_and_hide_low_priority_fields() {
+        let rows = [host("fra-01", "lab", None)];
+        let mut screen = Screen::default();
+        for width in [1440., 1099., 900., 590.] {
+            screen.frame(width, &rows, vec![]);
+            assert_eq!(screen.has("Last used"), width >= 1100.);
+            assert_eq!(screen.has("Group"), width >= 960.);
+            assert_eq!(screen.has("Key manager"), width >= 960.);
+            for label in [
+                "Alias", "Address", "User", "Port", "Connect", "Edit", "fra-01",
+            ] {
+                assert!(
+                    screen.has(label),
+                    "missing {label} at {width}: {:?}",
+                    screen.labels
+                );
+            }
+        }
+        screen.frame(900., &[], vec![]);
+        assert!(screen.has("Add your first host"));
+        screen.view.search = "not here".into();
+        screen.frame(900., &rows, vec![]);
+        assert!(screen.has("Clear search"));
+    }
+
+    fn press(key: Key) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn arrows_and_enter_connect_only_the_current_host() {
+        let rows = [host("one", "", None), host("two", "", None)];
+        let mut screen = Screen::default();
+        screen.frame(900., &rows, vec![]);
+        assert_eq!(screen.frame(900., &rows, press(Key::ArrowDown)), None);
+        assert_eq!(screen.view.selected(), Some("two"));
+        assert_eq!(
+            screen.frame(900., &rows, press(Key::Enter)),
+            Some(HostAction::Connect("two".into()))
+        );
+    }
+
+    #[test]
+    fn selection_survives_saving_a_host_outside_the_old_query_and_group() {
+        let rows = [host("old", "A", None), host("new", "B", None)];
+        let mut v = HostsView {
+            filter: Filter::Group("A".into()),
+            search: "old".into(),
+            ..Default::default()
+        };
+        assert_eq!(names(&mut v, &rows), ["old"]);
+        v.select("new");
+        assert_eq!(names(&mut v, &rows), ["old", "new"]);
+        assert_eq!(v.selected(), Some("new"));
+        v.search = "old".into();
+        assert_eq!(names(&mut v, &rows), ["old"]);
+        assert_eq!(v.selected(), Some("old"));
+    }
+
+    #[test]
+    fn keyboard_scroll_and_filter_keep_selection_visible_in_large_inventories() {
+        let rows: Vec<_> = (0..1000)
+            .map(|i| host(&format!("node-{i}"), "", None))
+            .collect();
+        let mut s = Screen::default();
+        s.frame(900., &rows, vec![]);
+        s.frame(900., &rows, press(Key::End));
+        assert_eq!(s.view.selected(), Some("node-999"));
+        assert!(s.view.offset > 990. * ROW);
+        s.frame(900., &rows, press(Key::PageUp));
+        let n = s.view.selected().unwrap()[5..].parse::<usize>().unwrap();
+        assert!(n > 990 && n < 999);
+        s.view.focus_search();
+        s.frame(900., &rows, vec![]);
+        s.frame(900., &rows, vec![egui::Event::Text("node-1".into())]);
+        assert_eq!(s.view.selected(), Some("node-1"));
+        assert_eq!(s.view.offset, 0.);
+        assert!(s.has("node-10"));
+        assert_eq!(s.frame(900., &rows, press(Key::Enter)), None);
+        s.frame(900., &rows, press(Key::PageDown));
+        assert_ne!(s.view.selected(), Some("node-1"));
+        s.frame(900., &rows, press(Key::Home));
+        assert_eq!(s.view.selected(), Some("node-1"));
+        assert_eq!(s.view.offset, 0.);
+    }
+
+    #[test]
+    fn expanded_tree_only_paints_visible_rows_and_respects_profile_order() {
+        let rows: Vec<_> = (0..2048)
+            .map(|i| host(&format!("db-{i}"), "Lab", None))
+            .collect();
+        let mut s = Screen::default();
+        s.view.set_groups(&["Staging".into(), "Lab".into()]);
+        s.view.expanded.insert("Lab".into());
+        s.frame(1440., &rows, vec![]);
+        assert!(s.shapes < 800, "painted {} shapes", s.shapes);
+        assert!(s.point("Staging").y < s.point("Lab").y);
+        assert!(s.point("db-0").x < 264.);
+        assert!(s.has("Settings"));
+    }
+
+    #[test]
+    fn compressed_drawer_keeps_legible_columns_and_clickable_actions() {
+        let mut rows = [host(
+            &"database-".repeat(18),
+            &"Production ".repeat(18),
+            None,
+        )];
+        rows[0].address = "db.cluster.eu-west-01.long.example.invalid".into();
+        rows[0].port = Some(65535);
+        for (window, drawer) in [(590., 220.), (590., 345.)] {
+            let mut s = Screen {
+                height: Some(298.),
+                side_width: Some(drawer),
+                ..Default::default()
+            };
+            s.view.set_split_target(Some("stage".into()));
+            s.frame(window, &rows, vec![]);
+            assert!(s.has("Alias"));
+            assert!(!s.has("Port"), "do not show a clipped port");
+            let edit = s.point("Edit");
+            let split = s.point("Split");
+            let connect = s.point("Connect");
+            assert!(connect.x > drawer + 40.);
+            assert!(connect.x < split.x && split.x < edit.x && edit.x < window);
+            assert_eq!(
+                s.click(&rows, connect),
+                Some(HostAction::Connect(rows[0].id.clone()))
+            );
+            assert_eq!(
+                s.click(&rows, edit),
+                Some(HostAction::Edit(rows[0].id.clone()))
+            );
+            assert_eq!(s.click(&rows, split), None);
+            s.frame(window, &rows, vec![]);
+            assert_eq!(
+                s.click(&rows, s.point("Split below")),
+                Some(HostAction::SplitBelow(rows[0].id.clone()))
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_the_search_icon_and_space_hint_focuses_search_without_connecting() {
+        let rows = [host("one", "", None)];
+        let mut s = Screen::default();
+        s.frame(900., &rows, vec![]);
+        let hint = s.point("Space F");
+        for pos in [hint, pos2(36. + 23., hint.y)] {
+            assert_eq!(s.click(&rows, pos), None);
+            assert!(s.ctx.wants_keyboard_input());
+            assert_eq!(s.frame(900., &rows, press(Key::Enter)), None);
+            assert!(!s.ctx.wants_keyboard_input());
+        }
+    }
+
+    #[test]
+    fn escape_exits_filter_and_returns_to_selected_host_without_connecting() {
+        let rows = [host("first", "", None), host("second", "", None)];
+        let mut s = Screen::default();
+        s.view.focus_search();
+        s.frame(900., &rows, vec![]);
+        s.frame(900., &rows, vec![egui::Event::Text("se".into())]);
+        assert_eq!(s.view.selected(), Some("second"));
+        assert_eq!(s.frame(900., &rows, press(Key::Escape)), None);
+        assert_eq!(s.view.search, "");
+        assert!(!s.ctx.wants_keyboard_input());
+        assert!(s.has("first"));
+        assert_eq!(s.view.selected(), Some("second"));
+    }
+
+    #[test]
+    fn scrolling_an_expanded_folder_does_not_scroll_the_table_or_hide_its_own_rows() {
+        let rows: Vec<_> = (0..2048)
+            .map(|i| host(&format!("db-{i}"), "Lab", None))
+            .collect();
+        let mut s = Screen::default();
+        s.view.expanded.insert("Lab".into());
+        s.frame(1440., &rows, vec![]);
+        let pointer = s.point("db-0");
+        s.frame(1440., &rows, vec![egui::Event::PointerMoved(pointer)]);
+        for _ in 0..5 {
+            s.frame(
+                1440.,
+                &rows,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -420.),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(s.point("db-0").x > 264.);
+        assert_eq!(s.view.offset, 0.);
+        assert!(
+            s.labels
+                .iter()
+                .any(|(label, p)| p.x < 264. && label.starts_with("db-"))
+        );
+        assert!(s.shapes < 800);
+    }
+}

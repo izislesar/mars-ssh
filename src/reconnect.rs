@@ -1,13 +1,18 @@
 //! One policy per pane. This timer owns neither a connection nor any input.
 use std::time::{Duration, Instant};
 
+// A flapping host can authenticate and immediately drop TCP forever. Only
+// replenish the automatic retry budget after a stable reconnection.
+const STABLE_FOR: Duration = Duration::from_secs(30);
 const BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
 
 #[derive(Debug, Default)]
 enum State {
     #[default]
     Idle,
-    Established,
+    Established {
+        retry: Option<(usize, Instant)>,
+    },
     Scheduled {
         deadline: Instant,
         step: usize,
@@ -32,7 +37,7 @@ impl Reconnect {
         self.enabled = enabled;
         // Switching off does not close an established session. A pending
         // series, however, must not restart if the switch is turned on again.
-        if !enabled && !matches!(self.state, State::Established) {
+        if !enabled && !matches!(self.state, State::Established { .. }) {
             self.cancel();
         }
     }
@@ -40,7 +45,16 @@ impl Reconnect {
     /// The current connection has *proved* authentication. Spawning ssh,
     /// observing a banner or reaching a password prompt is not sufficient.
     pub fn connected(&mut self) {
-        self.state = State::Established;
+        self.connected_at(Instant::now())
+    }
+
+    fn connected_at(&mut self, now: Instant) {
+        let retry = match self.state {
+            State::Attempting { step } => Some((step, now)),
+            State::Established { .. } => return,
+            _ => None,
+        };
+        self.state = State::Established { retry };
     }
 
     /// Report a terminated session once, after its child has stopped. A failed
@@ -51,7 +65,10 @@ impl Reconnect {
             return;
         }
         let step = match self.state {
-            State::Established => 0,
+            State::Established {
+                retry: Some((step, since)),
+            } if now.saturating_duration_since(since) < STABLE_FOR => step + 1,
+            State::Established { .. } => 0,
             State::Attempting { step } => step + 1,
             State::Scheduled { .. } | State::Idle => return,
         };
@@ -194,15 +211,35 @@ mod tests {
     }
 
     #[test]
-    fn verified_reconnect_resets_attempt_budget() {
+    fn immediate_disconnects_after_handshake_cannot_reset_the_budget_forever() {
+        let mut now = Instant::now();
+        let mut policy = Reconnect::default();
+        policy.set_enabled(true);
+        policy.connected_at(now);
+        for delay in BACKOFF_SECS {
+            policy.disconnected(true, now);
+            let wait = Duration::from_secs(delay);
+            assert_eq!(policy.remaining(now), Some(wait));
+            now += wait;
+            assert!(policy.take_due(now));
+            policy.connected_at(now);
+            now += SECOND;
+        }
+        policy.disconnected(true, now);
+        assert!(policy.remaining(now).is_none());
+    }
+
+    #[test]
+    fn stable_reconnect_resets_attempt_budget() {
         let now = Instant::now();
         let mut policy = Reconnect::default();
         policy.set_enabled(true);
         policy.connected();
         policy.disconnected(true, now);
         assert!(policy.take_due(now + SECOND));
-        policy.connected();
-        policy.disconnected(true, now + SECOND);
-        assert_eq!(policy.remaining(now + SECOND), Some(SECOND));
+        policy.connected_at(now + SECOND);
+        let later = now + SECOND + STABLE_FOR;
+        policy.disconnected(true, later);
+        assert_eq!(policy.remaining(later), Some(SECOND));
     }
 }

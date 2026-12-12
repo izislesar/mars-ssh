@@ -20,7 +20,7 @@ use eframe::egui::{self, Color32, Event, Key, Modifiers, Rect, Ui, vec2};
 const CELL_W: f32 = 9.;
 const CELL_H: f32 = 19.;
 const HISTORY: usize = 5000;
-const MINT: Color32 = Color32::from_rgb(128, 227, 203);
+const MINT: Color32 = Color32::from_rgb(0xEF, 0xB4, 0x8C);
 
 struct Size(usize, usize);
 
@@ -231,6 +231,26 @@ impl Terminal {
         ui.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect, cursor_rect }));
     }
 
+    /// Encode an explicitly requested paste, never an unqualified event.
+    pub fn paste(&mut self, text: &str) -> Option<Vec<u8>> {
+        self.alt_text = false;
+        let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
+        if text.is_empty()
+            || text
+                .chars()
+                .any(|c| c.is_control() && !(bracketed && matches!(c, '\n' | '\r' | '\t')))
+        {
+            return None;
+        }
+        let bytes = if bracketed {
+            format!("\x1b[200~{text}\x1b[201~").into_bytes()
+        } else {
+            text.as_bytes().to_vec()
+        };
+        self.resume_input();
+        Some(bytes)
+    }
+
     pub fn on_input(&mut self, evt: &Event) -> Option<Vec<u8>> {
         let mode = *self.term.mode();
         let alt_text = std::mem::take(&mut self.alt_text);
@@ -245,24 +265,13 @@ impl Terminal {
                 }
                 bytes
             }
-            Event::Paste(s) => {
-                let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
-                if s.is_empty()
-                    || s.chars()
-                        .any(|c| c.is_control() && !(bracketed && matches!(c, '\n' | '\r' | '\t')))
-                {
-                    return None;
-                }
-                if bracketed {
-                    format!("\x1b[200~{s}\x1b[201~").into_bytes()
-                } else {
-                    s.as_bytes().to_vec()
-                }
-            }
-            // egui-winit consumes Ctrl+C/X before the ordinary Key event.
-            // Ctrl+Shift+C is handled locally by the active pane first.
-            Event::Copy => vec![3],
-            Event::Cut => vec![24],
+            // Bare clipboard events have no keydown modifiers. Only an
+            // adjacent Ctrl+Shift+V/Paste pair may call paste() in the GUI.
+            Event::Key {
+                key: Key::C | Key::V | Key::X,
+                modifiers,
+                ..
+            } if modifiers.ctrl && modifiers.shift => return None,
             Event::Key {
                 key,
                 pressed: true,
@@ -279,11 +288,15 @@ impl Terminal {
             }
             _ => return None,
         };
+        self.resume_input();
+        Some(bytes)
+    }
+
+    fn resume_input(&mut self) {
         self.clear_selection();
         if self.term.grid().display_offset() != 0 {
             self.term.scroll_display(Scroll::Bottom);
         }
-        Some(bytes)
     }
 
     pub fn paint(&self, ui: &Ui, rect: Rect) {
@@ -322,7 +335,7 @@ impl Terminal {
                 fg = fg.lerp_to_gamma(bg, 0.42);
             }
             if view.selection.is_some_and(|s| s.contains(entry.point)) {
-                bg = Color32::from_rgb(44, 91, 92);
+                bg = Color32::from_rgb(0x50, 0x3E, 0x30);
                 fg = Color32::WHITE;
             }
             let shape = if view.display_offset == 0
@@ -514,12 +527,12 @@ fn palette(colors: &Colors, i: usize) -> Color32 {
             Color32::from_rgb(shade(n / 36), shade(n / 6), shade(n))
         }
         232..=255 => Color32::from_gray(8 + (i - 232) as u8 * 10),
-        257 => Color32::from_rgb(12, 16, 22),
+        257 => Color32::from_rgb(0x17, 0x17, 0x16),
         258 => MINT,
         259..=266 => palette(colors, i - 259).gamma_multiply_u8(170),
         267 => Color32::WHITE,
         268 => palette(colors, 256).gamma_multiply_u8(170),
-        _ => Color32::from_rgb(227, 232, 239),
+        _ => Color32::from_rgb(0xF3, 0xED, 0xE3),
     }
 }
 
@@ -618,8 +631,8 @@ mod tests {
             t.on_input(&key(Key::Backspace, Modifiers::NONE)),
             Some(vec![127])
         );
-        assert_eq!(t.on_input(&Event::Copy), Some(vec![3]));
-        assert_eq!(t.on_input(&Event::Cut), Some(vec![24]));
+        assert_eq!(t.on_input(&key(Key::C, Modifiers::CTRL)), Some(vec![3]));
+        assert_eq!(t.on_input(&key(Key::X, Modifiers::CTRL)), Some(vec![24]));
         assert_eq!(t.on_input(&key(Key::V, Modifiers::CTRL)), Some(vec![22]));
         assert_eq!(t.on_input(&key(Key::B, Modifiers::CTRL)), Some(vec![2]));
         assert_eq!(t.on_input(&key(Key::A, Modifiers::NONE)), None);
@@ -635,20 +648,29 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_clipboard_events_and_shifted_keys_never_become_pty_bytes() {
+        let mut t = Terminal::new(80, 24);
+        for event in [
+            Event::Copy,
+            Event::Cut,
+            Event::Paste("secret".into()),
+            key(Key::C, Modifiers::CTRL | Modifiers::SHIFT),
+            key(Key::V, Modifiers::CTRL | Modifiers::SHIFT),
+            key(Key::X, Modifiers::CTRL | Modifiers::SHIFT),
+        ] {
+            assert_eq!(t.on_input(&event), None);
+        }
+    }
+
+    #[test]
     fn paste_is_not_a_way_to_inject_remote_control_sequences() {
         let mut t = Terminal::new(80, 24);
-        assert_eq!(t.on_input(&Event::Paste("cmd\n".into())), None);
-        assert_eq!(
-            t.on_input(&Event::Paste("foo".into())),
-            Some(b"foo".to_vec())
-        );
+        assert_eq!(t.paste("cmd\n"), None);
+        assert_eq!(t.paste("foo"), Some(b"foo".to_vec()));
         t.feed(b"\x1b[?2004h");
-        assert_eq!(
-            t.on_input(&Event::Paste("a\nb".into())),
-            Some(b"\x1b[200~a\nb\x1b[201~".to_vec())
-        );
+        assert_eq!(t.paste("a\nb"), Some(b"\x1b[200~a\nb\x1b[201~".to_vec()));
         for s in ["a\x1b[201~", "\u{9b}201~", "a\x03", "\0"] {
-            assert_eq!(t.on_input(&Event::Paste(s.into())), None);
+            assert_eq!(t.paste(s), None);
             assert_eq!(t.on_input(&Event::Text(s.into())), None);
         }
     }

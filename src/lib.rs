@@ -1,4 +1,6 @@
+pub mod commands;
 pub mod echo;
+pub mod keys;
 pub mod layout;
 pub mod profiles;
 pub mod reconnect;

@@ -14,22 +14,18 @@ struct Desktop {
 
 impl Desktop {
     fn new() -> Self {
+        let mut app = Mars::with_profiles(mars_ssh::profiles::Profiles::default());
+        app.screen = Screen::Terminal;
+        Self::with_app(app)
+    }
+
+    fn with_app(app: Mars) -> Self {
         let ctx = Context::default();
         layout::apply_theme(&ctx);
-        // Keep tests independent of the developer's profile file.
         let mut d = Self {
             ctx,
             frame: eframe::Frame::_new_kittest(),
-            app: Mars {
-                panes: BTreeMap::from([(1, Pane::new())]),
-                layout: Layout::new(1),
-                active: 1,
-                next: 2,
-                profiles: vec![],
-                sidebar: true,
-                show_help: false,
-                notice: None,
-            },
+            app,
             size: vec2(1400., 800.),
             labels: vec![],
         };
@@ -39,15 +35,24 @@ impl Desktop {
     }
 
     fn paint(&mut self, events: Vec<Event>) {
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.paint_frame(events, modifiers);
+    }
+
+    fn paint_frame(
+        &mut self,
+        events: Vec<Event>,
+        modifiers: Modifiers,
+    ) -> Vec<egui::OutputCommand> {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
-            modifiers: events
-                .iter()
-                .find_map(|e| match e {
-                    Event::Key { modifiers, .. } => Some(*modifiers),
-                    _ => None,
-                })
-                .unwrap_or_default(),
+            modifiers,
             events,
             ..Default::default()
         };
@@ -65,9 +70,10 @@ impl Desktop {
         }
         let meshes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         assert!(!meshes.is_empty(), "the workspace did not render");
+        output.platform_output.commands
     }
 
-    fn click(&mut self, label: &str, index: usize) {
+    fn position(&mut self, label: &str, index: usize) -> Pos2 {
         self.paint(vec![]);
         let mut points = self
             .labels
@@ -76,9 +82,17 @@ impl Desktop {
             .map(|(_, p)| *p)
             .collect::<Vec<_>>();
         points.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let pos = *points
+        *points
             .get(index)
-            .unwrap_or_else(|| panic!("missing visible control {label} #{index}"));
+            .unwrap_or_else(|| panic!("missing visible control {label} #{index}"))
+    }
+
+    fn click(&mut self, label: &str, index: usize) {
+        let pos = self.position(label, index);
+        self.click_at(pos);
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
         self.paint(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             self.paint(vec![Event::PointerButton {
@@ -103,6 +117,13 @@ impl Desktop {
         }
     }
 
+    fn split(&mut self, axis: Axis) {
+        self.app
+            .perform(Action::Split(self.app.active, axis), &self.ctx);
+        self.paint(vec![]);
+        self.paint(vec![]);
+    }
+
     fn demo(&mut self) {
         self.click("Local demo", 0);
         let pane = &self.app.panes[&1];
@@ -114,9 +135,16 @@ impl Desktop {
     }
 
     fn wait_for_output(&mut self, text: &str) {
+        self.wait_for_output_in(1, text);
+    }
+
+    fn wait_for_output_in(&mut self, id: PaneId, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.app.panes[&1].terminal.copy_text().contains(text) {
-            assert!(Instant::now() < deadline, "PTY output deadline exceeded");
+        while !self.app.panes[&id].terminal.copy_text().contains(text) {
+            assert!(
+                Instant::now() < deadline,
+                "PTY {id} output deadline exceeded for {text:?}"
+            );
             std::thread::sleep(Duration::from_millis(10));
             self.paint(vec![]);
         }
@@ -126,21 +154,18 @@ impl Desktop {
 #[test]
 fn split_and_reconnect_are_clickable_and_independent() {
     let mut d = Desktop::new();
-    d.click("Split right", 0);
+    d.split(Axis::Horizontal);
     assert_eq!(d.app.panes.len(), 2);
     d.click("Reconnect", 1);
     assert!(d.app.panes[&2].reconnect.enabled());
     assert!(!d.app.panes[&1].reconnect.enabled());
     d.click("Reconnect", 1);
     assert!(!d.app.panes[&2].reconnect.enabled());
-    d.click("Split below", 0);
+    d.split(Axis::Vertical);
     assert_eq!(d.app.panes.len(), 3);
     d.size = vec2(920., 560.);
     d.paint(vec![]);
-    d.key(
-        Key::W,
-        Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND,
-    );
+    d.click("×", 0);
     assert_eq!(d.app.panes.len(), 2);
     assert!(d.app.panes.values().all(|p| p.session.is_none()));
 }
@@ -155,10 +180,7 @@ fn draft_is_local_until_enter_and_editor_keys_do_not_leak() {
     d.key(Key::Escape, Modifiers::NONE);
     assert!(!d.app.panes[&1].drafting);
     assert!(d.app.panes[&1].draft.text.is_empty());
-    d.key(
-        Key::Space,
-        Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND,
-    );
+    d.click("Draft", 0);
     d.paint(vec![Event::Text("printf 'mars-%s\\n' 42".into())]);
     d.key(Key::ArrowLeft, Modifiers::NONE);
     d.paint(vec![Event::Text("1".into())]);
@@ -224,10 +246,7 @@ fn alternate_screen_blocks_draft_and_stop_discards_unsubmitted_input() {
         .unwrap()
         .terminal
         .feed(b"\x1b[?1049h");
-    d.key(
-        Key::Space,
-        Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND,
-    );
+    d.click("Draft", 0);
     assert!(!d.app.panes[&1].drafting);
     d.app
         .panes
@@ -253,11 +272,8 @@ fn enter_in_new_split_cannot_submit_old_pane_draft() {
     d.click("Draft", 0);
     let command = "printf 'only-%s\\n' paneA";
     d.paint(vec![Event::Text(command.into())]);
-    // Keyboard splitting can leave focus on the old text field for one frame.
-    d.key(
-        Key::E,
-        Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND,
-    );
+    // A split can leave focus on the old text field for one frame.
+    d.split(Axis::Horizontal);
     assert_eq!(d.app.active, 2);
     d.key(Key::Enter, Modifiers::NONE);
     assert!(d.app.panes[&1].drafting);
@@ -265,6 +281,9 @@ fn enter_in_new_split_cannot_submit_old_pane_draft() {
     assert!(!d.app.panes[&1].terminal.copy_text().contains("only-paneA"));
     d.click("01  Local demo", 0);
     assert_eq!(d.app.active, 1);
+    // Header activation selects the pane but intentionally leaves command
+    // mode eligible; only the editor itself may submit input.
+    d.click(command, 0);
     d.key(Key::Enter, Modifiers::NONE);
     d.wait_for_output("only-paneA");
     assert_eq!(
@@ -278,3 +297,6 @@ fn enter_in_new_split_cannot_submit_old_pane_draft() {
     assert!(d.app.panes[&1].draft.text.is_empty());
     assert!(d.app.panes[&2].session.is_none());
 }
+
+#[path = "headless_v02.rs"]
+mod headless_v02;

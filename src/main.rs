@@ -5,22 +5,20 @@ use eframe::egui::{
 use mars_ssh::{
     echo::Draft,
     layout::{self, Axis, Layout, PaneId},
-    profiles::{self, Profile},
+    profiles::{AuthMethod, Profile},
     reconnect::Reconnect,
     session::{Session, SessionEvent, SshTarget},
     terminal::Terminal,
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-const INK: Color32 = Color32::from_rgb(227, 232, 239);
-const SOFT: Color32 = Color32::from_rgb(154, 168, 183);
-const MINT: Color32 = Color32::from_rgb(128, 227, 203);
-const HAZE: Color32 = Color32::from_rgb(31, 39, 49);
-const PANEL: Color32 = Color32::from_rgb(18, 24, 31);
-const TERM: Color32 = Color32::from_rgb(12, 16, 22);
+const INK: Color32 = Color32::from_rgb(0xF3, 0xED, 0xE3);
+const SOFT: Color32 = Color32::from_rgb(0xBE, 0xB6, 0xA9);
+const MINT: Color32 = Color32::from_rgb(0xEF, 0xB4, 0x8C);
+const HAZE: Color32 = Color32::from_rgb(0x39, 0x36, 0x33);
+const PANEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x1B);
+const TERM: Color32 = Color32::from_rgb(0x17, 0x17, 0x16);
+const ONLINE: Color32 = Color32::from_rgb(0x98, 0xBE, 0x88);
 
 fn main() -> eframe::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -34,14 +32,21 @@ fn main() -> eframe::Result<()> {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_app_id("io.github.mars-ssh")
-                .with_inner_size([1130.0, 740.0])
+                .with_inner_size([1440.0, 900.0])
                 .with_min_inner_size([590.0, 390.0]),
             ..Default::default()
         },
         Box::new(move |cc| {
             layout::apply_theme(&cc.egui_ctx);
-            let mut app = Mars::new();
+            shell::load_fonts(&cc.egui_ctx);
+            let demo_hosts = args.iter().any(|arg| arg == "--demo-hosts");
+            let mut app = if demo_hosts {
+                Mars::demo_hosts()
+            } else {
+                Mars::new()
+            };
             if demo {
+                app.screen = Screen::Terminal;
                 app.panes
                     .get_mut(&1)
                     .expect("initial pane")
@@ -52,292 +57,9 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-fn press_chord(ctx: &Context, chord: egui::Modifiers, key: Key) -> bool {
-    ctx.input_mut(|input| {
-        let mut pressed = false;
-        input.events.retain(|event| {
-            if let egui::Event::Key {
-                key: k,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
-                && *k == key
-                && modifiers.matches_logically(chord)
-            {
-                pressed |= !repeat;
-                false
-            } else {
-                true
-            }
-        });
-        pressed
-    })
-}
-
-struct Mars {
-    panes: BTreeMap<PaneId, Pane>,
-    layout: Layout,
-    active: PaneId,
-    next: PaneId,
-    profiles: Vec<Profile>,
-    sidebar: bool,
-    show_help: bool,
-    notice: Option<String>,
-}
-
-enum Action {
-    Activate(PaneId),
-    Split(PaneId, Axis),
-    Close(PaneId),
-    Save(Profile),
-    Help,
-}
-
-impl Mars {
-    fn new() -> Self {
-        let (profiles, notice) = match profiles::load() {
-            Ok(p) => (p, None),
-            Err(e) => (vec![], Some(e)),
-        };
-        Self {
-            panes: BTreeMap::from([(1, Pane::new())]),
-            layout: Layout::new(1),
-            active: 1,
-            next: 2,
-            profiles,
-            sidebar: true,
-            show_help: false,
-            notice,
-        }
-    }
-
-    fn perform(&mut self, action: Action) {
-        match action {
-            Action::Activate(id) => {
-                if id != self.active {
-                    self.active = id;
-                    if let Some(p) = self.panes.get_mut(&id)
-                        && p.drafting
-                    {
-                        p.focus_draft = true;
-                    }
-                }
-            }
-            Action::Split(id, axis) => {
-                let fresh = self.next;
-                self.next += 1;
-                if self.layout.split(id, fresh, axis) {
-                    self.panes.insert(fresh, Pane::new());
-                    self.perform(Action::Activate(fresh));
-                } else {
-                    self.notice = Some("This panel is too small to split again.".into());
-                }
-            }
-            Action::Close(id) => {
-                if self.layout.remove(id) {
-                    self.panes.remove(&id);
-                    if self.active == id {
-                        self.active = *self.panes.keys().next().expect("at least one pane remains");
-                    }
-                }
-            }
-            Action::Save(profile) => {
-                let mut next = self.profiles.clone();
-                if let Some(p) = next.iter_mut().find(|p| p.label == profile.label) {
-                    *p = profile;
-                } else {
-                    next.push(profile);
-                }
-                next.sort_by_key(|a| a.label.to_lowercase());
-                match profiles::save(&next) {
-                    Ok(()) => {
-                        self.profiles = next;
-                        self.notice = None;
-                    }
-                    Err(e) => self.notice = Some(e),
-                }
-            }
-            Action::Help => self.show_help = true,
-        }
-    }
-}
-
-impl eframe::App for Mars {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        let mut actions = Vec::new();
-        let chord = egui::Modifiers {
-            ctrl: true,
-            shift: true,
-            ..Default::default()
-        };
-        for (key, action) in [
-            (Key::E, Action::Split(self.active, Axis::Horizontal)),
-            (Key::O, Action::Split(self.active, Axis::Vertical)),
-            (Key::W, Action::Close(self.active)),
-        ] {
-            if press_chord(ctx, chord, key) {
-                actions.push(action);
-            }
-        }
-        if press_chord(ctx, chord, Key::P) {
-            self.sidebar = !self.sidebar;
-        }
-        if press_chord(ctx, chord, Key::Space)
-            && let Some(pane) = self.panes.get_mut(&self.active)
-        {
-            pane.toggle_draft();
-        }
-        let now = Instant::now();
-        for p in self.panes.values_mut() {
-            p.tick(ctx, now);
-        }
-        egui::TopBottomPanel::top("mars-title")
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("◈").size(23.0).color(MINT));
-                    ui.label(RichText::new("Mars SSH").size(19.0).strong().color(INK));
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(format!("WORKSPACE    /    {:02} PANELS", self.panes.len()))
-                            .monospace()
-                            .size(11.0)
-                            .color(SOFT),
-                    );
-                    ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Help").clicked() {
-                            actions.push(Action::Help);
-                        }
-                        if ui.selectable_label(self.sidebar, "Profiles").clicked() {
-                            self.sidebar = !self.sidebar;
-                        }
-                        if ui
-                            .button("Split below")
-                            .on_hover_text("New independent SSH panel below (Ctrl+Shift+O)")
-                            .clicked()
-                        {
-                            actions.push(Action::Split(self.active, Axis::Vertical));
-                        }
-                        if ui
-                            .button("Split right")
-                            .on_hover_text("New independent SSH panel to the right (Ctrl+Shift+E)")
-                            .clicked()
-                        {
-                            actions.push(Action::Split(self.active, Axis::Horizontal));
-                        }
-                    });
-                });
-            });
-
-        if self.sidebar {
-            egui::SidePanel::left("mars-profiles")
-                .default_width(194.0)
-                .min_width(150.0)
-                .max_width(270.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::same(13)),
-                )
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("PROFILES")
-                            .monospace()
-                            .size(11.0)
-                            .strong()
-                            .color(MINT),
-                    );
-                    ui.add_space(7.0);
-                    if self.profiles.is_empty() {
-                        ui.label(
-                            RichText::new("Saved hosts appear here.")
-                                .color(SOFT)
-                                .size(12.0),
-                        );
-                    }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for p in &self.profiles {
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 30.0],
-                                    egui::Button::new(&p.label),
-                                )
-                                .on_hover_text(&p.host)
-                                .clicked()
-                                && let Some(pane) = self.panes.get_mut(&self.active)
-                            {
-                                if pane.session.is_none() {
-                                    pane.load(p);
-                                } else {
-                                    self.notice =
-                                        Some("Open a new split to load another profile.".into());
-                                }
-                            }
-                        }
-                    });
-                    ui.with_layout(UiLayout::bottom_up(Align::Min), |ui| {
-                        ui.label(
-                            RichText::new("LOCAL  /  OPENSSH")
-                                .monospace()
-                                .size(10.0)
-                                .color(SOFT),
-                        );
-                        if let Some(message) = &self.notice {
-                            ui.label(RichText::new(message).color(SOFT));
-                        }
-                    });
-                });
-        }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(HAZE)
-                    .inner_margin(egui::Margin::same(4)),
-            )
-            .show(ctx, |ui| {
-                let rect = ui.available_rect_before_wrap();
-                let multiple = self.panes.len() > 1;
-                let active = self.active;
-                let panes = &mut self.panes;
-                self.layout.draw(ui, rect, |ui, rect, id| {
-                    if let Some(pane) = panes.get_mut(&id) {
-                        pane.ui(
-                            ui,
-                            rect,
-                            PaneView {
-                                id,
-                                active: id == active,
-                                multiple,
-                                now,
-                            },
-                            &mut actions,
-                        );
-                    }
-                });
-            });
-        if self.show_help {
-            egui::Window::new("Using Mars SSH").open(&mut self.show_help).resizable(true).default_width(490.0).show(ctx, |ui| {
-                ui.heading("Local command line");
-                ui.label("At the shell prompt, press Ctrl+Shift+Space or click Draft. Text appears instantly and stays local until you press Enter. Esc discards it. No shell hook or server changes.");
-                ui.label("Use normal terminal input for passwords and interactive programs such as vim. Draft mode does not detect what the remote program is doing.");
-                ui.add_space(8.0);
-                ui.heading("Reconnect");
-                ui.label("Opens a fresh SSH connection after an unexpected disconnect. Server programs and pending commands are not restored. Use tmux on the server if you need to reattach.");
-                ui.add_space(8.0);
-                ui.label("Ctrl+C is sent to SSH. Ctrl+Shift+C copies a selection or the visible screen; Ctrl+Shift+V pastes.");
-            });
-        }
-        for action in actions {
-            self.perform(action);
-        }
-    }
-}
+mod shell;
+use shell::{Action, Mars, Screen};
+mod hosts_view;
 
 #[derive(Clone, Copy)]
 struct PaneView {
@@ -361,11 +83,15 @@ struct Pane {
     status: String,
     title: String,
     details: Option<String>,
+    input_notice: Option<String>,
     cols: u16,
     rows: u16,
     ready: bool,
     demonstrated: bool,
     focus_terminal: bool,
+    profile_alias: Option<String>,
+    authenticated: bool,
+    terminal_focus_id: Option<egui::Id>,
 }
 
 impl Pane {
@@ -384,11 +110,15 @@ impl Pane {
             status: "NOT CONNECTED".into(),
             title: "New connection".into(),
             details: None,
+            input_notice: None,
             cols: 80,
             rows: 24,
             ready: false,
             demonstrated: false,
             focus_terminal: false,
+            profile_alias: None,
+            authenticated: false,
+            terminal_focus_id: None,
         }
     }
     fn load(&mut self, p: &Profile) {
@@ -396,18 +126,7 @@ impl Pane {
         self.target = None;
         self.demonstrated = false;
         self.title = "New connection".into();
-        self.form = Form {
-            label: p.label.clone(),
-            host: p.host.clone(),
-            user: p.user.clone().unwrap_or_default(),
-            port: p.port.map(|p| p.to_string()).unwrap_or_default(),
-            identity: p
-                .identity
-                .clone()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        };
+        self.form = Form::from_profile(p);
     }
     fn start_demo(&mut self, ctx: &Context) {
         if self.session.is_some() {
@@ -415,7 +134,10 @@ impl Pane {
         }
         self.reconnect.cancel();
         self.target = None;
-        self.title = "Local demo".into();
+        self.title = self
+            .profile_alias
+            .clone()
+            .unwrap_or_else(|| "Local demo".into());
         self.demonstrated = true;
         self.reset_terminal();
         let ctx = ctx.clone();
@@ -426,12 +148,14 @@ impl Pane {
         match self.form.profile() {
             Ok(p) => {
                 self.reconnect.cancel();
-                self.title = p.label;
+                self.title = p.alias.clone();
+                self.profile_alias = Some(p.alias);
                 self.target = Some(SshTarget {
                     host: p.host,
                     user: p.user,
                     port: p.port,
                     identity: p.identity,
+                    auth: p.auth,
                 });
                 self.demonstrated = false;
                 self.start(ctx, false);
@@ -455,9 +179,7 @@ impl Pane {
         }
     }
     fn draft_footer(&mut self, ui: &mut Ui, rect: Rect, view: PaneView) {
-        let PaneView {
-            id, active, now, ..
-        } = view;
+        let PaneView { id, active, .. } = view;
         ui.painter().rect_filled(rect, 4.0, PANEL);
         ui.scope_builder(
             UiBuilder::new()
@@ -468,7 +190,7 @@ impl Pane {
                 ui.horizontal_centered(|ui| {
                     if !self.drafting {
                         ui.label(
-                            RichText::new("LOCAL DRAFT   CTRL+SHIFT+SPACE")
+                            RichText::new(if rect.width()>=225. {"LOCAL DRAFT   ·   Click Draft"} else {"LOCAL DRAFT"})
                                 .monospace()
                                 .size(10.0)
                                 .color(SOFT),
@@ -482,12 +204,15 @@ impl Pane {
                     let enter = was_focused && ui.input(|i| {
                         !i.pointer.any_pressed() && i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed:true, repeat:false, modifiers, .. } if modifiers.is_none()))
                     });
+                    let mut rejected=false;
                     if was_focused {
                         ui.input_mut(|input| input.events.retain(|event| {
-                            !matches!(event, egui::Event::Paste(text) | egui::Event::Text(text)
+                            let invalid=matches!(event, egui::Event::Paste(text) | egui::Event::Text(text)
                                 | egui::Event::Ime(egui::ImeEvent::Commit(text))
                                 if text.len() > mars_ssh::echo::MAX_DRAFT_BYTES
-                                    || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+                                    || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+                            rejected|=invalid;
+                            !invalid
                         }));
                     }
                     let edit = ui.add_enabled(
@@ -496,24 +221,29 @@ impl Pane {
                             .id(draft_id)
                             .hint_text("Type a command · Enter to send")
                             .font(FontId::monospace(13.0))
-                            .desired_width((ui.available_width() - 50.0).max(38.0)),
+                            .desired_width(ui.available_width().max(23.0)),
                     );
                     if active && std::mem::take(&mut self.focus_draft) {
                         edit.request_focus();
                     }
                     let payload = self.draft.record_to_send();
-                    if enter && payload.is_none() && !cancel {
+                    if !cancel && (rejected || (enter && payload.is_none())) {
                         edit.request_focus();
+                    }
+                    if rejected && !cancel {
+                        self.input_notice=Some("The local command accepts one line without control characters.".into());
+                        ui.ctx().request_repaint();
                     }
                     if cancel {
                         self.drop_draft();
                         self.focus_terminal = true;
-                    } else if enter && let Some(payload) = payload
+                    } else if enter && !rejected && let Some(payload) = payload
                     {
                         if let Some(s) = &self.session
                             && let Err(e) = s.send(&payload)
                         {
-                            self.terminal_fault(e, now);
+                            self.input_notice=Some(e);
+                            edit.request_focus();
                             return;
                         }
                         self.drop_draft();
@@ -529,6 +259,7 @@ impl Pane {
         self.drop_draft();
         self.ready = false;
         self.details = None;
+        self.input_notice = None;
         self.retrying = false;
     }
     fn start(&mut self, ctx: &Context, retry: bool) {
@@ -559,7 +290,14 @@ impl Pane {
             Ok(s) => {
                 self.session = Some(s);
                 self.focus_terminal = true;
-                self.status = if local { "LOCAL SHELL" } else { "OPENING SSH" }.into();
+                self.status = if local {
+                    "LOCAL SHELL"
+                } else if self.retrying {
+                    "RECONNECTING"
+                } else {
+                    "OPENING SSH"
+                }
+                .into();
                 self.ready = local;
             }
             Err(e) => {
@@ -578,14 +316,29 @@ impl Pane {
     }
     fn terminal_fault(&mut self, e: String, now: Instant) {
         self.session = None;
-        self.reconnect.disconnected(!self.demonstrated, now);
+        let password_attempt = self.retrying
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.auth == AuthMethod::Password);
+        self.reconnect
+            .disconnected(!self.demonstrated && !password_attempt, now);
+        self.input_notice = None;
         self.ready = false;
         self.drop_draft();
         self.status = "CONNECTION LOST".into();
         self.details = Some(e);
     }
-    fn tick(&mut self, ctx: &Context, now: Instant) {
-        for _ in 0..96 {
+    fn tick(&mut self, ctx: &Context, now: Instant, frame_budget: Duration) {
+        let deadline = Instant::now() + frame_budget;
+        for event_index in 0..96 {
+            if event_index > 0 && Instant::now() >= deadline {
+                ctx.request_repaint();
+                break;
+            }
+            if event_index == 95 {
+                ctx.request_repaint();
+            }
             let Some(event) = self.session.as_mut().and_then(Session::poll) else {
                 break;
             };
@@ -602,14 +355,24 @@ impl Pane {
                     self.skip_raw_input |= self.retrying;
                     self.retrying = false;
                     self.ready = true;
+                    self.authenticated = true;
                     self.reconnect.connected();
                     self.status = "CONNECTED".into();
                 }
                 SessionEvent::Exited(code) => {
                     self.session = None;
                     self.drop_draft();
+                    // An interactive password retry may fail or be cancelled.
+                    // Do not repeatedly prompt once the attempt has ended.
+                    let password_attempt = self.retrying
+                        && self
+                            .target
+                            .as_ref()
+                            .is_some_and(|t| t.auth == AuthMethod::Password);
                     self.reconnect.disconnected(
-                        !self.demonstrated && (code.is_none() || code == Some(255)),
+                        !self.demonstrated
+                            && !password_attempt
+                            && (code.is_none() || code == Some(255)),
                         now,
                     );
                     self.details = code
@@ -644,12 +407,75 @@ impl Pane {
         }
     }
 
+    fn pane_controls(
+        &mut self,
+        ui: &mut Ui,
+        view: PaneView,
+        actions: &mut Vec<Action>,
+        menu: bool,
+    ) {
+        let PaneView {
+            id, multiple, now, ..
+        } = view;
+        if (multiple || self.target.is_some() || self.demonstrated)
+            && ui
+                .button(if menu { "Close pane" } else { "×" })
+                .on_hover_text("Close this panel")
+                .clicked()
+        {
+            actions.push(Action::Close(id));
+            if menu {
+                ui.close();
+            }
+        }
+        let scheduled = self.reconnect.remaining(now).is_some();
+        if (self.session.is_some() || scheduled)
+            && ui
+                .button(if self.retrying || scheduled {
+                    "Cancel"
+                } else {
+                    "Stop"
+                })
+                .on_hover_text("Disconnect and cancel retries")
+                .clicked()
+        {
+            self.stop();
+            if menu {
+                ui.close();
+            }
+        }
+        if !self.demonstrated {
+            let mut retry = self.reconnect.enabled();
+            if ui
+                .toggle_value(&mut retry, "Reconnect")
+                .on_hover_text("Retry unexpected disconnects; never resend input")
+                .changed()
+            {
+                self.reconnect.set_enabled(retry);
+                if self.ready {
+                    self.reconnect.connected();
+                }
+            }
+        }
+        if ui
+            .add_enabled(
+                self.ready && self.session.is_some() && self.terminal.is_live(),
+                egui::Button::selectable(self.drafting, "Draft"),
+            )
+            .on_hover_text("Instant local command line")
+            .clicked()
+        {
+            self.toggle_draft();
+            actions.push(Action::Activate(id));
+            if menu {
+                ui.close();
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, rect: Rect, view: PaneView, actions: &mut Vec<Action>) {
         let PaneView {
-            id,
-            active,
-            multiple,
-            now,
+            id, active, now, ..
         } = view;
         if rect.width() < 5.0 || rect.height() < 25.0 {
             return;
@@ -673,58 +499,44 @@ impl Pane {
             |ui| {
                 ui.set_clip_rect(header);
                 ui.horizontal_centered(|ui| {
-                    if ui
-                        .selectable_label(
-                            active,
-                            RichText::new(format!("{id:02}  {}", self.title)).color(INK),
+                    let compact = header.width() < 310.;
+                    let title = format!("{id:02}  {}", self.title);
+                    let reserve = if compact { 43. } else { 230. };
+                    let max_title = (header.width() - reserve).clamp(16., 300.);
+                    let title_size = ui
+                        .fonts_mut(|f| {
+                            f.layout_no_wrap(title.clone(), FontId::proportional(14.), INK)
+                                .size()
+                                .x
+                                + 13.
+                        })
+                        .min(max_title);
+                    let drag_handle = ui
+                        .add_sized(
+                            [title_size, 24.],
+                            egui::Button::selectable(active, RichText::new(&title).color(INK))
+                                .sense(Sense::click_and_drag())
+                                .truncate(),
                         )
-                        .clicked()
-                    {
-                        actions.push(Action::Activate(id));
+                        .on_hover_text(title);
+                    if shell::drag_header(drag_handle, id).clicked() {
+                        actions.push(Action::Chrome(id));
                     }
-                    if header.width() > 435.0 {
+                    if header.width() > 610. {
                         ui.label(
                             RichText::new(&self.status)
-                                .color(if self.ready { MINT } else { SOFT })
+                                .color(if self.ready { ONLINE } else { SOFT })
                                 .monospace()
-                                .size(10.0),
+                                .size(10.),
                         );
                     }
                     ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
-                        if multiple && ui.button("×").on_hover_text("Close this panel").clicked() {
-                            actions.push(Action::Close(id));
-                        }
-                        if (self.session.is_some() || self.reconnect.remaining(now).is_some())
-                            && ui
-                                .button("Stop")
-                                .on_hover_text("Disconnect and cancel retries")
-                                .clicked()
-                        {
-                            self.stop();
-                        }
-                        if !self.demonstrated {
-                            let mut retry = self.reconnect.enabled();
-                            if ui
-                                .toggle_value(&mut retry, "Reconnect")
-                                .on_hover_text("Retry unexpected disconnects; never resend input")
-                                .changed()
-                            {
-                                self.reconnect.set_enabled(retry);
-                                if self.ready {
-                                    self.reconnect.connected();
-                                }
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                self.ready && self.session.is_some() && self.terminal.is_live(),
-                                egui::Button::selectable(self.drafting, "Draft"),
-                            )
-                            .on_hover_text("Instant local command line (Ctrl+Shift+Space)")
-                            .clicked()
-                        {
-                            self.toggle_draft();
-                            actions.push(Action::Activate(id));
+                        if compact {
+                            ui.menu_button("…", |ui| self.pane_controls(ui, view, actions, true))
+                                .response
+                                .on_hover_text("Pane controls");
+                        } else {
+                            self.pane_controls(ui, view, actions, false);
                         }
                     });
                 });
@@ -749,6 +561,7 @@ impl Pane {
                 ui.make_persistent_id(("terminal", id)),
                 Sense::click_and_drag(),
             );
+            self.terminal_focus_id = Some(response.id);
             if (response.dragged_by(egui::PointerButton::Primary)
                 || response.drag_stopped_by(egui::PointerButton::Primary))
                 && let (Some(a), Some(b)) = (
@@ -790,12 +603,18 @@ impl Pane {
             let skip_raw_input = std::mem::take(&mut self.skip_raw_input);
             if active
                 && !skip_raw_input
-                && !self.retrying
+                && (!self.retrying
+                    || self
+                        .target
+                        .as_ref()
+                        .is_some_and(|t| t.auth == AuthMethod::Password))
                 && !self.drafting
                 && response.has_focus()
                 && ctx.input(|i| i.focused)
                 && self.session.is_some()
             {
+                #[cfg(target_os = "linux")]
+                egui_winit::mark_terminal_input(&ctx, response.id);
                 self.terminal.focus_input(ui, content);
                 ctx.memory_mut(|m| {
                     m.set_focus_lock_filter(
@@ -808,7 +627,8 @@ impl Pane {
                         },
                     )
                 });
-                for evt in ctx.input(|i| i.events.clone()) {
+                let mut events = ctx.input(|i| i.events.clone()).into_iter().peekable();
+                while let Some(evt) = events.next() {
                     if let egui::Event::Key {
                         key,
                         pressed: true,
@@ -825,46 +645,76 @@ impl Pane {
                             .scroll(if *key == Key::PageUp { amount } else { -amount });
                         continue;
                     }
-                    if matches!(&evt,egui::Event::Key { key:Key::C, pressed:true, modifiers,.. } if modifiers.ctrl && modifiers.shift)
-                    {
-                        ctx.copy_text(self.terminal.copy_text());
-                        continue;
-                    }
-                    if matches!(&evt, egui::Event::Copy) {
-                        let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
-                        if ctrl && shift {
-                            ctx.copy_text(self.terminal.copy_text());
+                    // The Linux backend records modifiers at keydown. A
+                    // frame can contain several shortcuts and all releases.
+                    // Never infer paste authorization from frame-wide state.
+                    let bytes = match &evt {
+                        egui::Event::Key {
+                            key: key @ (Key::C | Key::V),
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                            if *key == Key::C {
+                                ctx.copy_text(self.terminal.copy_text());
+                                continue;
+                            }
+                            // The backend emits the paste immediately after
+                            // the key. An absent clipboard cannot arm a later
+                            // paste or authorize another pane's input.
+                            let Some(egui::Event::Paste(text)) =
+                                events.next_if(|e| matches!(e, egui::Event::Paste(_)))
+                            else {
+                                self.input_notice =
+                                    Some("The clipboard does not contain text.".into());
+                                break;
+                            };
+                            let Some(paste) = self.terminal.paste(&text) else {
+                                self.input_notice=Some("Clipboard text contains control characters or needs bracketed paste.".into());
+                                break;
+                            };
+                            Some(paste)
                         }
-                        if !ctrl || shift {
-                            continue;
-                        }
-                    }
-                    if matches!(&evt, egui::Event::Cut)
-                        && !ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift)
-                    {
-                        continue;
-                    }
-                    let bytes = if matches!(&evt, egui::Event::Paste(_)) {
-                        // egui-winit does not attach per-event modifiers to Paste.
-                        // Suppress ambiguous events rather than risk sending clipboard data.
-                        match ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift)) {
-                            (true, true) => self.terminal.on_input(&evt),
-                            (true, false) => Some(vec![0x16]),
-                            _ => None,
-                        }
-                    } else {
-                        self.terminal.on_input(&evt)
+                        _ => self.terminal.on_input(&evt),
                     };
                     if let Some(bytes) = bytes
                         && let Some(s) = &self.session
                         && let Err(e) = s.send(&bytes)
                     {
-                        self.terminal_fault(e, now);
+                        // Reject this batch without closing the PTY or
+                        // submitting its remainder (such as an Enter key).
+                        self.input_notice = Some(e);
                         break;
                     }
                 }
             }
             self.terminal.paint(ui, content);
+            if let Some(notice) = self.input_notice.clone() {
+                let box_rect =
+                    Rect::from_min_size(content.min, vec2(content.width().min(440.), 32.));
+                ui.painter().rect_filled(box_rect, 4., PANEL);
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt(("input-notice", id))
+                        .max_rect(box_rect.shrink(5.)),
+                    |ui| {
+                        ui.set_clip_rect(box_rect);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                self.input_notice = None;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Input not sent: {notice}"))
+                                        .color(layout::ERROR),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    },
+                );
+            }
             if full_content.height() > 75.0 && self.session.is_some() {
                 let footer = Rect::from_min_max(
                     pos2(full_content.left(), content.bottom() + 3.0),
@@ -875,7 +725,7 @@ impl Pane {
             if self.session.is_none() {
                 let retry = self.reconnect.remaining(now);
                 let label = retry
-                    .map(|d| format!("Retry in {}s", d.as_secs().saturating_add(1)))
+                    .map(|d| format!("Reconnecting in {}s", d.as_secs().saturating_add(1)))
                     .unwrap_or_else(|| self.status.clone());
                 let box_rect = Rect::from_center_size(
                     content.center(),
@@ -938,6 +788,11 @@ impl Pane {
                                 .color(SOFT),
                         );
                         ui.add_space(8.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.label)
+                                .hint_text("Alias (required)")
+                                .desired_width(width),
+                        );
                         let host = ui.add(
                             egui::TextEdit::singleline(&mut self.form.host)
                                 .hint_text("Host or alias")
@@ -959,11 +814,6 @@ impl Pane {
                             );
                         });
                         ui.collapsing("Profile options", |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.form.label)
-                                    .hint_text("Profile name")
-                                    .desired_width(width - 20.0),
-                            );
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.form.identity)
                                     .hint_text("Local identity path (optional)")
@@ -1013,9 +863,26 @@ struct Form {
     port: String,
     label: String,
     identity: String,
+    group: Option<String>,
+    auth: AuthMethod,
 }
 
 impl Form {
+    fn from_profile(p: &Profile) -> Self {
+        Self {
+            label: p.alias.clone(),
+            host: p.host.clone(),
+            user: p.user.clone().unwrap_or_default(),
+            port: p.port.map(|p| p.to_string()).unwrap_or_default(),
+            identity: p
+                .identity
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            group: p.group.clone(),
+            auth: p.auth,
+        }
+    }
     fn profile(&self) -> Result<Profile, String> {
         fn nonblank(s: &str) -> Option<&str> {
             let s = s.trim();
@@ -1060,13 +927,27 @@ impl Form {
                     .ok_or("Port must be 1–65535.")
             })
             .transpose()?;
-        let label = nonblank(&self.label).unwrap_or(raw).to_string();
+        let alias = nonblank(&self.label)
+            .ok_or("Enter an alias for this host.")?
+            .to_string();
+        let identity = if self.auth == AuthMethod::Password {
+            None
+        } else {
+            nonblank(&self.identity).map(Into::into)
+        };
+        if self.auth == AuthMethod::Key && identity.is_none() {
+            return Err("Choose a local SSH key.".into());
+        }
         Ok(Profile {
-            label,
+            alias,
             host: host.to_string(),
             user: user.map(str::to_string),
             port,
-            identity: nonblank(&self.identity).map(Into::into),
+            identity,
+            group: self.group.clone(),
+            auth: self.auth,
+            starred: false,
+            last_connected: None,
         })
     }
 }
@@ -1078,6 +959,7 @@ mod tests {
     fn alias_keeps_user_and_port_unspecified() {
         let p = Form {
             host: "prod-alias".into(),
+            label: "Production".into(),
             ..Form::default()
         }
         .profile()
@@ -1088,6 +970,7 @@ mod tests {
     fn ipv6_and_inline_user_are_structured() {
         let p = Form {
             host: "me@[2001:db8::1]".into(),
+            label: "IPv6".into(),
             port: "2222".into(),
             ..Form::default()
         }
@@ -1104,6 +987,7 @@ mod tests {
             assert!(
                 Form {
                     host: host.into(),
+                    label: "Example".into(),
                     ..Form::default()
                 }
                 .profile()
