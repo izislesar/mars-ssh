@@ -29,13 +29,13 @@ pub(super) struct SessionRow<'a> {
 
 fn lanes(area: Rect) -> (Rect, Rect) {
     if area.width() >= 900. {
-        let w = 216.;
+        let w = 208.;
         (
             Rect::from_min_max(area.min, egui::pos2(area.right() - w - 10., area.bottom())),
             Rect::from_min_max(egui::pos2(area.right() - w, area.top()), area.max),
         )
     } else {
-        let h = 62.;
+        let h = 65.;
         (
             Rect::from_min_max(area.min + vec2(0., h + 8.), area.max),
             Rect::from_min_max(area.min, egui::pos2(area.right(), area.top() + h)),
@@ -50,9 +50,13 @@ pub(super) fn focus(
     active: PaneId,
 ) -> (Rect, Option<PaneId>) {
     let (terminal, nav) = lanes(area);
-    ui.painter().rect_filled(nav, 11, PANEL);
-    ui.painter()
-        .rect_stroke(nav, 11, (1., BORDER), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(nav, super::station::RADIUS, PANEL);
+    ui.painter().rect_stroke(
+        nav,
+        super::station::RADIUS,
+        (1., BORDER),
+        egui::StrokeKind::Inside,
+    );
     let mut rail = ui.new_child(
         UiBuilder::new()
             .id_salt("focus-session-rail")
@@ -64,7 +68,11 @@ pub(super) fn focus(
     if vertical {
         rail.horizontal(|ui| {
             ui.add_space(5.);
-            ui.label(RichText::new("Sessions").strong().size(16.).color(TEXT));
+            ui.label(
+                RichText::new("Sessions")
+                    .font(super::typography::title(ui.ctx(), 17.))
+                    .color(TEXT),
+            );
             ui.label(
                 RichText::new(sessions.len().to_string())
                     .monospace()
@@ -105,7 +113,13 @@ fn item(ui: &mut Ui, s: &SessionRow<'_>, active: PaneId, width: f32) -> egui::Re
     } else {
         "New"
     };
-    let frame = Frame::new().fill(SURFACE).corner_radius(8);
+    let frame = Frame::new()
+        .fill(if selected {
+            mars_ssh::layout::SELECTED
+        } else {
+            SURFACE
+        })
+        .corner_radius(super::station::RADIUS);
     let inner = frame.show(ui, |ui| {
         ui.vertical(|ui| {
             let b = egui::Button::new(RichText::new(s.name).color(if selected {
@@ -127,7 +141,8 @@ fn item(ui: &mut Ui, s: &SessionRow<'_>, active: PaneId, width: f32) -> egui::Re
                     MUTED
                 }));
                 ui.label(
-                    RichText::new(format!("{status}   ·   {:02}", s.id))
+                    RichText::new(format!("{status}  /  {:02}", s.id))
+                        .monospace()
                         .size(11.)
                         .color(MUTED),
                 );

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use mars_ssh::layout::{
-    ACCENT as MINT, BG as TERM, BORDER as HAZE, CONNECTED as ONLINE, MUTED as SOFT, PANEL,
+    ACCENT as MINT, BORDER as HAZE, CONNECTED as ONLINE, MUTED as SOFT, PANEL, TERMINAL as TERM,
     TEXT as INK,
 };
 
@@ -76,6 +76,7 @@ use shell::{Action, Mars, Screen};
 mod hosts_view;
 mod motion;
 mod picker;
+mod station;
 mod typography;
 mod workspace_view;
 
@@ -216,7 +217,9 @@ impl Pane {
     }
     fn draft_footer(&mut self, ui: &mut Ui, rect: Rect, view: PaneView, actions: &mut Vec<Action>) {
         let PaneView { id, active, .. } = view;
-        ui.painter().rect_filled(rect, 0., layout::SURFACE);
+        ui.painter().rect_filled(rect, 0., layout::PANEL);
+        ui.painter()
+            .hline(rect.x_range(), rect.top() + 0.5, (1., HAZE));
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt(("draft", id))
@@ -521,9 +524,7 @@ impl Pane {
         let mut submit = false;
         let mut cancel =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
-        let frame = egui::Frame::popup(&ctx.style())
-            .inner_margin(20)
-            .corner_radius(2);
+        let frame = station::dialog(ctx, 20);
         let dialog = egui::Modal::new(egui::Id::new(("ssh-auth-modal", id))).frame(frame);
         dialog.show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 70.).clamp(100., 430.);
@@ -730,20 +731,17 @@ impl Pane {
         ui.painter().rect_filled(
             header,
             0,
-            layout::SURFACE.lerp_to_gamma(layout::SELECTED, emphasis * 0.52),
+            layout::PANEL.lerp_to_gamma(layout::SELECTED, emphasis * 0.63),
         );
         ui.painter().rect_stroke(
             rect,
             0,
-            (1., HAZE.lerp_to_gamma(MINT, emphasis * 0.33)),
+            (1., HAZE.lerp_to_gamma(MINT, emphasis * 0.47)),
             egui::StrokeKind::Inside,
         );
         if emphasis > 0. {
-            ui.painter().vline(
-                header.left() + 1.,
-                header.y_range(),
-                (3., MINT.gamma_multiply(emphasis)),
-            );
+            let tab = Rect::from_min_size(header.left_top(), vec2(52.0, header.height()));
+            station::active_rule(ui, tab, emphasis);
         }
         let header = header.shrink2(vec2(8.0, 2.0));
         ui.scope_builder(
@@ -752,8 +750,16 @@ impl Pane {
                 ui.set_clip_rect(header);
                 ui.horizontal_centered(|ui| {
                     let compact = header.width() < 310.;
+                    if !compact {
+                        let (mark, _) = ui.allocate_exact_size(vec2(8., 10.), Sense::hover());
+                        if self.ready {
+                            ui.painter().circle_filled(mark.center(), 3., ONLINE);
+                        } else {
+                            ui.painter().circle_stroke(mark.center(), 3., (1., SOFT));
+                        }
+                    }
                     let title = format!("{id:02}  {}", self.title);
-                    let reserve = if compact { 43. } else { 230. };
+                    let reserve = if compact { 43. } else { 242. };
                     let max_title = (header.width() - reserve).clamp(16., 300.);
                     let font = FontId::monospace(14.);
                     let text_width = ui

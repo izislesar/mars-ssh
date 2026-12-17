@@ -708,15 +708,18 @@ impl Mars {
         let keys = self.screen == Screen::Keys;
         let width = (ui.available_width() - 50.).clamp(170., 720.);
         egui::ScrollArea::vertical().id_salt(("preferences",self.screen as u8)).show(ui,|ui|{
-            egui::Frame::new().inner_margin(24).show(ui,|ui|{
+            egui::Frame::new().fill(layout::BG).inner_margin(24).show(ui,|ui|{
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y=11.;
                 let title=if keys {"Key manager"}else{"Settings"};
+                ui.label(RichText::new("LOCAL WORKSPACE").monospace().size(11.).color(SOFT));
                 ui.label(RichText::new(title).font(typography::title(ui.ctx(),28.)).color(INK));
                 let section=|ui:&mut Ui,name:&str|{
-                    ui.add_space(6.);
-                    ui.separator();
-                    ui.label(RichText::new(name).color(MINT).monospace().size(12.));
+                    ui.add_space(8.);
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::hover());
+                    ui.painter().rect_filled(r, station::RADIUS, layout::PANEL);
+                    ui.painter().hline(r.x_range(), r.top() + 0.5, (1., HAZE));
+                    ui.painter().text(r.left_center() + vec2(9., 0.), egui::Align2::LEFT_CENTER, name, FontId::monospace(12.), MINT);
                 };
                 if keys {
                     section(ui,"LOCAL IDENTITIES");
@@ -726,7 +729,7 @@ impl Mars {
                     }
                     if self.key_paths.is_empty(){ui.label(RichText::new("No identities found").color(SOFT));}
                     for path in &self.key_paths {
-                        ui.label(RichText::new(path.to_string_lossy()).monospace());
+                        ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace()).truncate()).on_hover_text(path.to_string_lossy());
                     }
                 } else {
                     section(ui,"APPEARANCE");
@@ -824,11 +827,11 @@ impl Mars {
                 ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, HAZE);
                 ui.set_min_size(sheet.size());
                 ui.set_clip_rect(viewport.intersect(sheet));
-                ui.painter().rect_filled(sheet,12.,layout::SURFACE);
+                ui.painter().rect_filled(sheet,6.,layout::SURFACE);
                 ui.painter().hline(sheet.x_range(),sheet.top()+1.,(1.,HAZE));
                 ui.painter().rect_stroke(
                     sheet,
-                    12.,
+                    6.,
                     egui::Stroke::new(1.0_f32, HAZE),
                     egui::StrokeKind::Inside,
                 );
@@ -854,6 +857,7 @@ impl Mars {
                         });
                     });
                 });
+                ui.painter().hline(header.x_range(), header.bottom() + 3., (1., HAZE));
                 let footer_top = inner.bottom() - 66.;
                 let body = Rect::from_min_max(
                     pos2(inner.left(), header.bottom() + 8.),
@@ -1337,8 +1341,8 @@ impl eframe::App for Mars {
             .exact_height(50.)
             .frame(
                 egui::Frame::new()
-                    .fill(layout::WELL)
-                    .stroke(egui::Stroke::new(1.0_f32, layout::PANEL))
+                    .fill(layout::PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, layout::BORDER))
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
@@ -1357,13 +1361,8 @@ impl eframe::App for Mars {
                         self.sidebar = !self.sidebar;
                     }
                     if !narrow || self.screen != Screen::Terminal {
-                        let (mark, _) = ui.allocate_exact_size(vec2(29., 28.), Sense::hover());
-                        let p = ui.painter();
-                        p.rect_filled(mark, 8, layout::SELECTED);
-                        let c = mark.center();
-                        p.circle_stroke(c, 7.0, (1.35, MINT));
-                        p.line_segment([c + vec2(-9., 4.), c + vec2(8., -5.)], (1.45, MINT));
-                        p.circle_filled(c + vec2(7.5, -4.5), 2.1, layout::CONNECTED);
+                        let (mark, _) = ui.allocate_exact_size(vec2(27., 25.), Sense::hover());
+                        station::terminal_mark(ui, mark);
                         ui.label(
                             RichText::new("Mars SSH")
                                 .font(typography::title(ui.ctx(), 16.))
@@ -1376,7 +1375,7 @@ impl eframe::App for Mars {
                         screen = Some(Screen::Hosts);
                     }
                     let tools = if self.can_split() {
-                        if show_view { 347. } else { 242. }
+                        if show_view { 318. } else { 211. }
                     } else if self.screen == Screen::Terminal {
                         if show_view { 239. } else { 132. }
                     } else {
@@ -1499,7 +1498,7 @@ impl eframe::App for Mars {
                     ui.painter().circle_filled(
                         light.center(),
                         3.5,
-                        if count > 0 { MINT } else { SOFT },
+                        if count > 0 { ONLINE } else { SOFT },
                     );
                     ui.label(
                         RichText::new(format!("{count} active {noun}"))
@@ -1716,10 +1715,7 @@ impl eframe::App for Mars {
         }
         if commands_open || command_alpha > 0. {
             let mut picked = None;
-            let frame = egui::Frame::window(&ctx.style())
-                .inner_margin(16)
-                .corner_radius(2)
-                .multiply_with_opacity(command_alpha);
+            let frame = station::dialog(ctx, 16).multiply_with_opacity(command_alpha);
             egui::Window::new("Commands")
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .title_bar(false)
@@ -1785,7 +1781,7 @@ fn shortcut_button(ui: &mut Ui, key: &str, action: &str, status: bool) -> egui::
         ("command-row", response.id),
         response.hovered() || focused,
     );
-    p.rect_filled(row, 1, layout::SELECTED.gamma_multiply(hover));
+    p.rect_filled(row, station::RADIUS, layout::SELECTED.gamma_multiply(hover));
     if focused {
         p.rect_stroke(row, 1, (2., MINT), egui::StrokeKind::Inside);
     }
@@ -1840,7 +1836,7 @@ fn tab_button(
                     .x
                     + 24.
             })
-            .clamp(58., 164.);
+            .clamp(58., 152.);
         ui.add_sized(
             [width, 28.],
             egui::Button::new(RichText::new(name).monospace().size(14.).color(if active {
@@ -1861,9 +1857,10 @@ fn tab_button(
     let r = area.response.rect;
     let level = motion::highlight(ui.ctx(), ("tab-underline", ui.id(), name), active);
     if level > 0. {
-        ui.painter().line_segment(
-            [pos2(r.left(), bar_bottom), pos2(r.right(), bar_bottom)],
-            egui::Stroke::new(2.0_f32, MINT.gamma_multiply(level)),
+        station::active_rule(
+            ui,
+            Rect::from_min_max(r.min, pos2(r.right(), bar_bottom)),
+            level,
         );
     }
     area.inner.clicked()
@@ -1874,7 +1871,7 @@ fn split_control(ui: &mut Ui, axis: Axis) -> egui::Response {
         Axis::Horizontal => "Split right",
         Axis::Vertical => "Split below",
     };
-    let (row, response) = ui.allocate_exact_size(vec2(110., 33.), Sense::click());
+    let (row, response) = ui.allocate_exact_size(vec2(96., 31.), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), title)
     });
@@ -1884,19 +1881,12 @@ fn split_control(ui: &mut Ui, axis: Axis) -> egui::Response {
         ("split-control", response.id),
         response.hovered() || response.has_focus(),
     );
-    p.rect_filled(row, 1, layout::SURFACE);
-    p.rect_filled(row, 1, layout::SELECTED.gamma_multiply(hover));
+    p.rect_filled(row, station::RADIUS, layout::WELL);
+    p.rect_filled(row, station::RADIUS, layout::SELECTED.gamma_multiply(hover));
     p.rect_stroke(
         row,
-        1,
-        (
-            1.,
-            if response.has_focus() {
-                MINT
-            } else {
-                layout::PANEL
-            },
-        ),
+        station::RADIUS,
+        (1., if response.has_focus() { MINT } else { HAZE }),
         egui::StrokeKind::Inside,
     );
     let rect = Rect::from_center_size(row.left_center() + vec2(18., 0.), vec2(17., 15.));
@@ -1907,10 +1897,10 @@ fn split_control(ui: &mut Ui, axis: Axis) -> egui::Response {
         Axis::Vertical => p.hline(rect.x_range(), rect.center().y, stroke),
     };
     p.text(
-        row.left_center() + vec2(35., 0.),
+        row.left_center() + vec2(32., 0.),
         egui::Align2::LEFT_CENTER,
         title,
-        FontId::proportional(14.),
+        FontId::proportional(13.),
         INK,
     );
     response.on_hover_text("Choose a host for a new pane beside the active session")

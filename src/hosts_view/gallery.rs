@@ -1,7 +1,7 @@
 //! Virtualized card catalogue. Selection belongs to HostsView; sessions are opaque IDs.
 use super::*;
 
-const GAP: f32 = 14.;
+const GAP: f32 = 12.;
 pub(super) struct Gallery {
     pub columns: usize,
     card_width: f32,
@@ -15,7 +15,7 @@ impl Gallery {
         Self {
             columns,
             card_width,
-            height: if compact { 90. } else { 142. },
+            height: if compact { 90. } else { 136. },
             gap_y: if compact { 8. } else { GAP },
         }
     }
@@ -174,7 +174,8 @@ pub(super) fn group_shelf(
 }
 
 fn server_glyph(p: &Painter, r: Rect, color: Color32) {
-    p.rect_filled(r, 9, color.gamma_multiply(0.18));
+    p.rect_filled(r, 4, PANEL);
+    outline(p, r, 4, BORDER, 1.);
     let c = r.center();
     for y in [-5., 5.] {
         let tray = Rect::from_center_size(c + vec2(0., y), vec2(18., 7.));
@@ -243,7 +244,7 @@ fn card(
     let hovered = hit.hovered() || star.hovered() || menu.hovered();
     p.rect_filled(
         r,
-        11,
+        crate::station::RADIUS,
         if selected {
             SELECTED
         } else if hovered {
@@ -255,7 +256,7 @@ fn card(
     outline(
         p,
         r,
-        11,
+        crate::station::RADIUS,
         if selected || hit.has_focus() {
             ACCENT.gamma_multiply(if keyboard { 1. } else { 0.70 })
         } else {
@@ -263,6 +264,13 @@ fn card(
         },
         1.,
     );
+    if selected {
+        p.rect_filled(
+            Rect::from_min_size(r.left_top() + vec2(0., 8.), vec2(2., r.height() - 16.)),
+            0,
+            ACCENT,
+        );
+    }
     let badge = Rect::from_min_size(
         r.left_top() + vec2(12., if full { 9. } else { 5. }),
         vec2(34., if full { 32. } else { 27. }),
@@ -304,7 +312,12 @@ fn card(
     );
     text(p, lower, &addr, FontId::monospace(12.), MUTED);
     if full {
-        let group = r.left_top() + vec2(13., 72.);
+        p.hline(
+            (r.left() + 12.)..=(r.right() - 12.),
+            r.bottom() - 36.,
+            (1., BORDER),
+        );
+        let group = r.left_top() + vec2(13., 67.);
         let label = if h.group.is_empty() {
             "Ungrouped"
         } else {
@@ -343,7 +356,7 @@ fn card(
     let go = control(ui, launch, ("card-connect", &h.id), label, true);
     p.rect_filled(
         launch,
-        6,
+        4,
         if go.hovered() || go.has_focus() {
             ACCENT
         } else if selected {

@@ -40,11 +40,7 @@ impl SplitPicker {
         let input = id.with("filter");
         let mut pick = None;
         let opening = std::mem::take(&mut self.opening);
-        let frame = egui::Frame::popup(&ctx.style())
-            .fill(layout::SURFACE)
-            .inner_margin(16)
-            .corner_radius(12)
-            .stroke((1., layout::BORDER));
+        let frame = station::dialog(ctx, 16);
         let modal = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 72.).clamp(280., 520.);
             ui.set_width(width);
@@ -189,7 +185,7 @@ impl SplitPicker {
                         let hover = response.hovered();
                         p.rect_filled(
                             r,
-                            1,
+                            station::RADIUS,
                             if selected {
                                 layout::SELECTED
                             } else if hover {
@@ -201,7 +197,7 @@ impl SplitPicker {
                         if selected || hover {
                             p.rect_stroke(
                                 r,
-                                1,
+                                station::RADIUS,
                                 (1., if selected { MINT } else { HAZE }),
                                 StrokeKind::Inside,
                             );

@@ -694,7 +694,7 @@ fn palette(colors: &Colors, i: usize) -> Color32 {
             Color32::from_rgb(shade(n / 36), shade(n / 6), shade(n))
         }
         232..=255 => Color32::from_gray(8 + (i - 232) as u8 * 10),
-        257 => crate::layout::BG,
+        257 => crate::layout::TERMINAL,
         258 => crate::layout::ACCENT,
         259..=266 => palette(colors, i - 259).gamma_multiply_u8(170),
         267 => Color32::WHITE,

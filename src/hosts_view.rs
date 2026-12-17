@@ -41,6 +41,7 @@ enum Filter {
     All,
     Starred,
     Recent,
+    Live,
     Group(String),
 }
 
@@ -50,6 +51,7 @@ impl Filter {
             Self::All => true,
             Self::Recent => h.last_used.is_some() || h.connected,
             Self::Starred => h.starred,
+            Self::Live => h.connected,
             Self::Group(name) => h.group == *name,
         }
     }
@@ -321,6 +323,7 @@ enum Icon {
     List,
     Star(f32),
     Recent,
+    Terminal,
     Folder,
     Expand(f32),
     Key,
@@ -354,6 +357,10 @@ fn icon(p: &Painter, c: Pos2, which: Icon, ink: Color32) {
                 path(&[(-3., y), (8., y)]);
                 p.circle_filled(c + vec2(-7., y), 1., ink);
             }
+        }
+        Icon::Terminal => {
+            path(&[(-7., -4.), (-2., 0.), (-7., 4.)]);
+            path(&[(1., 4.), (7., 4.)]);
         }
         Icon::Recent => {
             p.circle_stroke(c, 8., pen);
@@ -489,9 +496,15 @@ fn button(
     } else {
         (if hover { SELECTED } else { PANEL }, TEXT)
     };
-    p.rect_filled(r, 7, fill);
+    p.rect_filled(r, crate::station::RADIUS, fill);
     if !primary || !enabled {
-        outline(p, r, 7, if hover { ACCENT } else { BORDER }, 1.);
+        outline(
+            p,
+            r,
+            crate::station::RADIUS,
+            if hover { ACCENT } else { BORDER },
+            1.,
+        );
     }
     if resp.has_focus() {
         outline(p, r.expand(2.), 2, ACCENT, 1.);
@@ -555,7 +568,14 @@ fn nav(
 ) -> Response {
     let resp = control(ui, r, ("nav", title), title, true);
     let p = ui.painter();
-    motion.highlight(ui, resp.id, r, 1, resp.hovered(), selected);
+    motion.highlight(
+        ui,
+        resp.id,
+        r,
+        crate::station::RADIUS,
+        resp.hovered(),
+        selected,
+    );
     if selected {
         p.rect_filled(col(r, 0., 2.), 0, ACCENT);
     }
@@ -647,8 +667,8 @@ impl HostsView {
                     text(
                         ui.painter(),
                         col(strap, 10., nav_width - 10.),
-                        "CONNECTIONS",
-                        FontId::proportional(11.),
+                        "WORKSPACE",
+                        FontId::monospace(11.),
                         MUTED,
                     );
                     ui.add_space(5.);
@@ -686,7 +706,28 @@ impl HostsView {
                         action = Some(HostAction::Hosts);
                     }
                 }
-                ui.add_space(if compact { 6. } else { 18. });
+                let live = hosts.iter().filter(|h| h.connected).count();
+                let active = ui
+                    .allocate_space(vec2(nav_width, if compact { 32. } else { 38. }))
+                    .1;
+                if nav(
+                    ui,
+                    &mut self.motion,
+                    active,
+                    "Live sessions",
+                    Icon::Terminal,
+                    self.filter == Filter::Live,
+                    Some(live),
+                )
+                .clicked()
+                {
+                    self.filter = Filter::Live;
+                    self.search.clear();
+                    self.last_index = None;
+                    self.key_selection = false;
+                    action = Some(HostAction::Hosts);
+                }
+                ui.add_space(if compact { 6. } else { 14. });
                 let (_, heading) =
                     ui.allocate_space(vec2(nav_width, if compact { 35. } else { 59. }));
                 let heading = heading.shrink2(vec2(10., 0.));
@@ -695,7 +736,7 @@ impl HostsView {
                 text(
                     ui.painter(),
                     heading,
-                    "G R O U P S",
+                    "GROUPS",
                     FontId::monospace(11.),
                     MUTED,
                 );
@@ -1060,36 +1101,32 @@ fn search_box(ui: &mut Ui, r: Rect, query: &mut String, focus: bool) -> bool {
     changed
 }
 
-/// A small, static wire landscape. This is profile artwork, not fake
-/// telemetry: repeated rows are derived only from the public display alias.
-fn landscape(p: &Painter, area: Rect, alias: &str) {
+/// Sparse vector ornament for onboarding. No timer, animation or per-host assets.
+fn landscape(p: &Painter, area: Rect, _: &str) {
     let p = p.with_clip_rect(area);
-    let phase = alias
-        .bytes()
-        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) as f32
-        * 0.00001;
-    let phase = phase.sin() * 0.09;
-    let ridge = |x: f32, z: f32, cx: f32, cz: f32, spread: f32| {
-        let dx = x - cx;
-        let dz = z - cz;
-        (-(dx * dx + dz * dz * 0.42) / spread).exp()
-    };
-    for n in 0..31 {
-        let z = n as f32 / 30.;
-        let mut points = Vec::with_capacity(90);
-        for col in 0..=86 {
-            let x = col as f32 / 86.;
-            let h = ridge(x, z, 0.68 + phase, 0.38, 0.026) * 0.52
-                + ridge(x, z, 0.16 - phase, 0.40, 0.041) * 0.31
-                + ridge(x, z, 0.46, 0.77, 0.012) * 0.16;
-            let f = 1. + 0.045 * (x * 38. + z * 8.).sin() + 0.035 * (x * 63. - z * 11.).cos();
-            points.push(pos2(
-                area.left() + x * area.width(),
-                area.top() + area.height() * (0.62 + z * 0.36 - h * f),
-            ));
-        }
-        let ink = ACCENT.gamma_multiply(0.20 + 0.65 * (1. - (z - 0.42).abs() * 1.7).max(0.));
-        p.add(egui::Shape::line(points, (0.85, ink)));
+    let c = area.center();
+    for x in (-7..=7).map(|i| i as f32 * 14.) {
+        p.vline(
+            c.x + x,
+            c.y - 30. ..=c.y + 30.,
+            (1., BORDER.gamma_multiply(0.55)),
+        );
+    }
+    for y in [-28., -14., 0., 14., 28.] {
+        p.hline(
+            c.x - 100. ..=c.x + 100.,
+            c.y + y,
+            (1., BORDER.gamma_multiply(0.55)),
+        );
+    }
+    let well = Rect::from_center_size(c, vec2(76., 52.));
+    p.rect_filled(well, 5, PANEL);
+    outline(&p, well, 5, BORDER, 1.);
+    for points in [
+        vec![c + vec2(-16., -9.), c + vec2(-7., 0.), c + vec2(-16., 9.)],
+        vec![c + vec2(0., 9.), c + vec2(17., 9.)],
+    ] {
+        p.add(egui::Shape::line(points, (2., ACCENT)));
     }
 }
 
@@ -1135,12 +1172,7 @@ fn inspector(ui: &Ui, r: Rect, h: &HostRow) -> Option<HostAction> {
         Sense::hover(),
     )
     .on_hover_text(address);
-    let height = (body.height() - 420.).clamp(0., 172.);
-    let mut y = 122.;
-    if height > 64. {
-        landscape(p, band(r, y + 12., height), &h.alias);
-        y += height + 15.;
-    }
+    let mut y = 118.;
     let port = h.port.map_or_else(|| "22".into(), |n| n.to_string());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1253,18 +1285,27 @@ fn footer(ui: &Ui, r: Rect, h: &HostRow) -> Option<HostAction> {
     {
         action = Some(HostAction::Edit(h.id.clone()));
     }
+    let compact_resume = h.connected && !can_resume;
     if button(
         ui,
         next(connect_width),
-        "Connect",
+        if compact_resume { "Resume" } else { "Connect" },
         (!tiny).then_some(Icon::Enter),
         !can_resume,
         true,
     )
-    .on_hover_text("Open a new session · Enter")
+    .on_hover_text(if compact_resume {
+        "Return to the open terminal without reconnecting"
+    } else {
+        "Open a new session · Enter"
+    })
     .clicked()
     {
-        action = Some(HostAction::Connect(h.id.clone()));
+        action = Some(if compact_resume {
+            HostAction::Resume(h.id.clone())
+        } else {
+            HostAction::Connect(h.id.clone())
+        });
     }
     if can_resume
         && button(
@@ -1479,6 +1520,7 @@ impl HostsView {
             Filter::All => None,
             Filter::Starred => Some("Starred"),
             Filter::Recent => Some("Recent"),
+            Filter::Live => Some("Live sessions"),
             Filter::Group(name) if name.is_empty() => Some("Ungrouped"),
             Filter::Group(name) => Some(name.as_str()),
         };
@@ -1562,6 +1604,10 @@ impl HostsView {
                     "No starred hosts",
                     "Select the star next to a host to pin it here.",
                 ),
+                Filter::Live => (
+                    "No live sessions",
+                    "Connect to a host and it will appear here.",
+                ),
                 Filter::Recent => (
                     "No recent connections",
                     "Hosts appear here after you connect.",
@@ -1620,11 +1666,8 @@ impl HostsView {
         let bounds = ui.available_rect_before_wrap();
         let viewport = ui.ctx().content_rect().width();
         let short = bounds.height() < 520.;
-        let inspect = !self.cards
-            && !self.switchable
-            && bounds.width() >= 1040.
-            && bounds.height() >= 548.
-            && !hosts.is_empty();
+        let inspect =
+            !self.cards && bounds.width() >= 1100. && bounds.height() >= 548. && !hosts.is_empty();
         let card = col(bounds, bounds.width() - 280., 280.);
         let table = if inspect {
             col(bounds, 0., bounds.width() - 280.)
@@ -1645,7 +1688,7 @@ impl HostsView {
         let p = ui.painter().clone();
         p.rect_filled(bounds, 0, BG);
         let mut action = None;
-        let head = band(r, if short { 8. } else { 28. }, CONTROL);
+        let head = band(r, if short { 8. } else { 23. }, CONTROL);
         let add_width = if r.width() < 275. { 115. } else { 145. };
         text(
             &p,
@@ -1665,14 +1708,14 @@ impl HostsView {
             col(head, r.width() - add_width, add_width),
             "Add host",
             Some(Icon::Add),
-            false,
+            true,
             true,
         )
         .clicked()
         {
             action = Some(HostAction::NewHost);
         }
-        let search_line = band(r, if short { 60. } else { 96. }, CONTROL);
+        let search_line = band(r, if short { 60. } else { 79. }, CONTROL);
         let mut search = search_line;
         if self.switchable {
             let switch_width = if search_line.width() < 370. {
@@ -1741,7 +1784,7 @@ impl HostsView {
         let shortcuts = self.cards && !short && r.width() >= 710. && !self.groups.is_empty();
         if shortcuts
             && let Some(filter) =
-                gallery::group_shelf(ui, band(r, 155., 42.), &self.groups, &self.filter)
+                gallery::group_shelf(ui, band(r, 133., 42.), &self.groups, &self.filter)
         {
             self.filter = filter;
             self.last_index = None;
@@ -1753,9 +1796,9 @@ impl HostsView {
             if short {
                 110.
             } else if shortcuts {
-                210.
+                184.
             } else {
-                156.
+                133.
             },
             if short { 32. } else { 48. },
         );
@@ -1772,7 +1815,7 @@ impl HostsView {
         );
         if rows.is_empty() {
             let empty = Rect::from_min_max(header.min, bounds.max - vec2(padding, 8.));
-            if !self.switchable && empty.height() > 310. && empty.width() > 420. {
+            if hosts.is_empty() && empty.height() > 310. && empty.width() > 420. {
                 let art = Rect::from_center_size(empty.center() - vec2(0., 130.), vec2(225., 85.));
                 landscape(&p, art, "mars");
             }
@@ -1833,6 +1876,7 @@ impl HostsView {
                 Filter::All => "All connections",
                 Filter::Starred => "Starred",
                 Filter::Recent => "Recent",
+                Filter::Live => "Live sessions",
                 Filter::Group(name) if name.is_empty() => "Ungrouped",
                 Filter::Group(name) => name,
             };
@@ -2012,6 +2056,24 @@ mod tests {
             .into_iter()
             .map(|h| h.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn live_filter_excludes_recent_but_disconnected_hosts() {
+        let offline = host("used-to-be-live", "Fleet", Some(100));
+        let mut online = host("live-now", "Fleet", None);
+        online.connected = true;
+        let hosts = [offline, online];
+        let mut screen = Screen::default();
+        screen.frame(1440., &hosts, vec![]);
+        assert!(
+            screen.has("Live sessions"),
+            "the library should expose live sessions"
+        );
+        let p = screen.point("Live sessions");
+        screen.click(&hosts, p);
+        assert!(!screen.view.filter.matches(&hosts[0]));
+        assert!(screen.view.filter.matches(&hosts[1]));
     }
 
     #[test]

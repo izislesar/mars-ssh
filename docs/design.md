@@ -11,6 +11,25 @@ Instant typing is an explicit pane-local single-line draft. It sends Unicode tex
 Each pane has a reconnect toggle (off by default). Explicit disconnect and clean exit do not reconnect. Abrupt exits on a verified session can schedule bounded retries with backoff and cancellation. All such attempts create a fresh PTY; no input is resent and server state is not restored.
 The terminal is the focus visually: a dark inset work surface and a per-pane connection strip; no unrelated UI. Native Wayland/X11 where verifiable.
 
+## 0.6 Station
+
+- Layers: well `#0B1017`, terminal `#0C131D`, catalog `#111923`, panel
+  `#141C27`, raised surface `#18212D`. Focus and primary actions are
+  `#9EC7FA`; live connection text is green `#82DEA9`. Amber is reserved
+  for stars and warnings. Panels use 5–8 point radii and single-pixel rules.
+- Live sessions is a local collection of ready saved-host sessions, including
+  background tabs. Use Resume to activate a live pane instead of reconnecting.
+  The compact selected-host bar keeps Resume when there is no room for both
+  connection actions. A wide List places host details and actions at the right.
+- The terminal keeps its own canvas, inset pane metadata, history and draft
+  controls. Chrome and overlays never change PTY geometry merely to animate a
+  transition. Focus mode changes layout intentionally, not session identity.
+- Forms, chooser, sign-in and commands share the same surface and accent.
+  Settings and Key manager use compact section rules and separate labels from
+  values. Bundled fonts retain their existing OFL notices; user-installed font
+  overrides remain local. Rendered contrast was checked for body,
+  secondary and active text pairings; this is not an accessibility audit.
+
 ## 0.5 catalogue and workspace
 
 The gallery renderer is a child module of HostsView. It virtualizes lines of
