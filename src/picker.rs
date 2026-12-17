@@ -41,9 +41,9 @@ impl SplitPicker {
         let mut pick = None;
         let opening = std::mem::take(&mut self.opening);
         let frame = egui::Frame::popup(&ctx.style())
-            .fill(PANEL)
+            .fill(layout::SURFACE)
             .inner_margin(16)
-            .corner_radius(2)
+            .corner_radius(12)
             .stroke((1., layout::BORDER));
         let modal = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 72.).clamp(280., 520.);

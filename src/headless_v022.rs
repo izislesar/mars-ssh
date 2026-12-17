@@ -76,7 +76,7 @@ fn editor_backdrop_never_dims_the_moving_sheet() {
             });
             let sheet = shapes.iter().find_map(|s| match &s.shape {
                 Shape::Rect(r)
-                    if r.rect.width() == 365.
+                    if r.rect.width() == crate::shell::EDITOR_WIDTH
                         && r.rect.height() > 250.
                         && r.fill != Color32::TRANSPARENT =>
                 {
@@ -89,10 +89,10 @@ fn editor_backdrop_never_dims_the_moving_sheet() {
             }
             if let (Some(shade), Some((sheet, fill))) = (shade, sheet) {
                 assert!(
-                    shade.right() <= sheet.left(),
+                    !shade.intersect(sheet).is_positive(),
                     "{shade:?} covers {sheet:?} at frame {frame}"
                 );
-                assert_eq!(fill, PANEL);
+                assert_eq!(fill, layout::SURFACE);
             }
         }
     }

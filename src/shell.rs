@@ -19,6 +19,8 @@ pub(super) enum Screen {
     Settings,
 }
 
+pub(super) const EDITOR_WIDTH: f32 = 408.;
+
 struct Tab {
     id: u64,
     layout: Layout,
@@ -34,6 +36,7 @@ enum Editor {
 pub(super) enum Action {
     Activate(PaneId),
     Chrome(PaneId),
+    Navigate(PaneId),
     Split(PaneId, Axis),
     Close(PaneId),
     Save(Profile),
@@ -51,6 +54,7 @@ pub(super) struct Mars {
     pub(super) screen: Screen,
     tabs: Vec<Tab>,
     current_tab: u64,
+    workspace_view: workspace_view::View,
     hosts: HostsView,
     commands: Commands,
     picker: Option<picker::SplitPicker>,
@@ -84,6 +88,7 @@ impl Mars {
             screen: Screen::Hosts,
             tabs: vec![],
             current_tab: 1,
+            workspace_view: workspace_view::View::Split,
             hosts: HostsView::default(),
             commands: Commands::default(),
             picker: None,
@@ -104,6 +109,9 @@ impl Mars {
         };
         app.rebuild_rows();
         app
+    }
+    pub(super) fn configure_catalog(&mut self, cards: bool) {
+        self.hosts.start_in_gallery(cards);
     }
     pub(super) fn new() -> Self {
         match profiles::load() {
@@ -420,7 +428,14 @@ impl Mars {
                     p.focus_draft = true;
                 }
             }
+            Action::Navigate(id) => {
+                if self.current_ids().contains(&id) && self.active != id {
+                    self.active = id;
+                    self.change_screen(Screen::Terminal, ctx);
+                }
+            }
             Action::Split(id, axis) => {
+                self.workspace_view = workspace_view::View::Split;
                 let new = self.id();
                 if self.layout.split(id, new, axis) {
                     self.panes.insert(new, Pane::new());
@@ -659,6 +674,7 @@ impl Mars {
                         Axis::Horizontal => DockEdge::Right,
                         Axis::Vertical => DockEdge::Bottom,
                     };
+                    self.workspace_view = workspace_view::View::Split;
                     self.open_host(&alias, Some((id, edge)), ctx);
                 }
                 None => self.open_in_empty(&alias, id, ctx),
@@ -763,7 +779,7 @@ impl Mars {
             Editor::RemoveGroup(_) => "Remove group",
         };
         let viewport = ctx.content_rect();
-        let width = (viewport.width() - 32.).clamp(280., 365.);
+        let width = (viewport.width() - 32.).clamp(280., EDITOR_WIDTH);
         let y = viewport.top() + 52.;
         let height = (viewport.bottom() - 42. - y).max(130.);
         let x = viewport.right() - width * progress;
@@ -808,11 +824,11 @@ impl Mars {
                 ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, HAZE);
                 ui.set_min_size(sheet.size());
                 ui.set_clip_rect(viewport.intersect(sheet));
-                ui.painter().rect_filled(sheet,0.,PANEL);
-                ui.painter().hline(sheet.x_range(),sheet.top()+1.,(2.,MINT));
+                ui.painter().rect_filled(sheet,12.,layout::SURFACE);
+                ui.painter().hline(sheet.x_range(),sheet.top()+1.,(1.,HAZE));
                 ui.painter().rect_stroke(
                     sheet,
-                    0.,
+                    12.,
                     egui::Stroke::new(1.0_f32, HAZE),
                     egui::StrokeKind::Inside,
                 );
@@ -1314,6 +1330,9 @@ impl eframe::App for Mars {
         }
         tab_rows.sort_by_key(|r| r.0);
         let narrow = ctx.content_rect().width() < 960.;
+        let workspace_count = self.current_ids().len();
+        let show_view = self.screen == Screen::Terminal && workspace_count > 1;
+
         egui::TopBottomPanel::top("mars-tabs")
             .exact_height(50.)
             .frame(
@@ -1338,15 +1357,18 @@ impl eframe::App for Mars {
                         self.sidebar = !self.sidebar;
                     }
                     if !narrow || self.screen != Screen::Terminal {
-                        let (mark, _) = ui.allocate_exact_size(vec2(21., 20.), Sense::hover());
-                        for n in 0..3 {
-                            let a = mark.left_bottom() + vec2(1. + n as f32 * 6., -3.);
-                            ui.painter().line_segment(
-                                [a, a + vec2(5., -14.)],
-                                (2.5, MINT.gamma_multiply(1. - 0.23 * n as f32)),
-                            );
-                        }
-                        ui.label(RichText::new("mars / ssh").monospace().size(15.).color(INK));
+                        let (mark, _) = ui.allocate_exact_size(vec2(29., 28.), Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(mark, 8, layout::SELECTED);
+                        let c = mark.center();
+                        p.circle_stroke(c, 7.0, (1.35, MINT));
+                        p.line_segment([c + vec2(-9., 4.), c + vec2(8., -5.)], (1.45, MINT));
+                        p.circle_filled(c + vec2(7.5, -4.5), 2.1, layout::CONNECTED);
+                        ui.label(
+                            RichText::new("Mars SSH")
+                                .font(typography::title(ui.ctx(), 16.))
+                                .color(INK),
+                        );
                         ui.add_space(11.);
                         ui.separator();
                     }
@@ -1354,9 +1376,9 @@ impl eframe::App for Mars {
                         screen = Some(Screen::Hosts);
                     }
                     let tools = if self.can_split() {
-                        242.
+                        if show_view { 347. } else { 242. }
                     } else if self.screen == Screen::Terminal {
-                        132.
+                        if show_view { 239. } else { 132. }
                     } else {
                         0.
                     };
@@ -1410,6 +1432,24 @@ impl eframe::App for Mars {
                         });
                     if self.screen == Screen::Terminal {
                         ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            if show_view {
+                                let label = if self.workspace_view.focused(workspace_count) {
+                                    "Split view"
+                                } else {
+                                    "Focus mode"
+                                };
+                                if ui
+                                    .add_sized([98., 32.], egui::Button::new(label))
+                                    .on_hover_text("Change view without closing sessions")
+                                    .clicked()
+                                {
+                                    self.workspace_view = self.workspace_view.toggled();
+                                    ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                                    });
+                                    self.change_screen(Screen::Terminal, ctx);
+                                }
+                            }
                             if self.can_split() {
                                 for axis in [Axis::Vertical, Axis::Horizontal] {
                                     if split_control(ui, axis).clicked() {
@@ -1517,7 +1557,7 @@ impl eframe::App for Mars {
         let mut host_action = None;
         if self.screen != Screen::Terminal && (!narrow || self.sidebar) {
             egui::SidePanel::left("mars-host-tree")
-                .exact_width(if narrow { 220. } else { 264. })
+                .exact_width(if narrow { 220. } else { 230. })
                 .frame(
                     egui::Frame::new()
                         .fill(PANEL)
@@ -1565,8 +1605,29 @@ impl eframe::App for Mars {
                         }
                         let mut rects = vec![];
                         let active = self.active;
+                        let focused = self.workspace_view.focused(pane_count);
+                        let mut region = work.shrink(10.);
+                        if focused {
+                            let ids = self.current_ids();
+                            let sessions: Vec<_> = ids
+                                .iter()
+                                .filter_map(|id| {
+                                    self.panes.get(id).map(|p| workspace_view::SessionRow {
+                                        id: *id,
+                                        name: &p.title,
+                                        ready: p.ready,
+                                        occupied: p.target.is_some() || p.demonstrated,
+                                    })
+                                })
+                                .collect();
+                            let (area, jump) = workspace_view::focus(ui, region, &sessions, active);
+                            region = area;
+                            if let Some(id) = jump {
+                                actions.push(Action::Navigate(id));
+                            }
+                        }
                         let panes = &mut self.panes;
-                        self.layout.draw(ui, work.shrink(7.), |ui, rect, id| {
+                        let mut render = |ui: &mut Ui, rect: Rect, id: PaneId| {
                             rects.push((id, rect));
                             if let Some(pane) = panes.get_mut(&id) {
                                 pane.ui(
@@ -1581,7 +1642,12 @@ impl eframe::App for Mars {
                                     &mut actions,
                                 );
                             }
-                        });
+                        };
+                        if focused {
+                            render(ui, region, active);
+                        } else {
+                            self.layout.draw(ui, region, render);
+                        }
                         if split_alpha < 1.0 {
                             for (_, rect) in &rects {
                                 ui.painter().rect_stroke(
@@ -1772,9 +1838,9 @@ fn tab_button(
                 f.layout_no_wrap(name.into(), FontId::monospace(14.), INK)
                     .size()
                     .x
-                    + 14.
+                    + 24.
             })
-            .clamp(35., 160.);
+            .clamp(58., 164.);
         ui.add_sized(
             [width, 28.],
             egui::Button::new(RichText::new(name).monospace().size(14.).color(if active {
@@ -1782,7 +1848,12 @@ fn tab_button(
             } else {
                 SOFT
             }))
-            .frame(false)
+            .fill(if active {
+                layout::SELECTED
+            } else {
+                Color32::TRANSPARENT
+            })
+            .frame(active)
             .truncate(),
         )
         .on_hover_text(name)

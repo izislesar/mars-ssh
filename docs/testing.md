@@ -113,3 +113,17 @@ Add your first host при 590×390 и 1440×900, закрытие через Es
 Точечные регрессии: `cargo test --locked --release terminal::tests`,
 `cargo test --locked --release held_edge`,
 `cargo test --locked --release scrolling_from_a_background`.
+
+## 0.5 catalogue and workspace
+
+- `cargo test --release --locked --offline`: 184 passed, 2 opt-in SSH fixtures
+  not run. New coverage: card grid bounds, last incomplete row, view switching
+  without activation, pane region separation, and preserving two open PTYs.
+- `cargo fmt --all -- --check` and `cargo clippy --locked --offline --all-targets
+  -- -D warnings` passed. No changes to transport, credentials or profile format.
+- Real Weston/Wayland captures at 1440×900, 900×640 and 590×390 show the
+  catalogue, list switch, quick group filter, compact tree and editor.
+- Two local Bash PTYs labeled nyc-api and fra-01 remained independent across
+  Focus and Split. Navigating inside Focus accepted input in the selected
+  existing shell, and both unique outputs remained after restoring Split.
+- No live remote hosts, personal config or real keyring were used in this pass.

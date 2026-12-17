@@ -95,6 +95,8 @@ impl HostRow {
 
 #[derive(Default)]
 pub struct HostsView {
+    cards: bool,
+    switchable: bool,
     filter: Filter,
     search: String,
     selected: Option<String>,
@@ -109,6 +111,11 @@ pub struct HostsView {
 }
 
 impl HostsView {
+    pub fn start_in_gallery(&mut self, cards: bool) {
+        self.cards = cards;
+        self.switchable = true;
+    }
+
     pub fn set_reduce_motion(&mut self, reduce: bool) {
         if self.motion.reduced != reduce {
             self.motion.reduced = reduce;
@@ -482,9 +489,9 @@ fn button(
     } else {
         (if hover { SELECTED } else { PANEL }, TEXT)
     };
-    p.rect_filled(r, 2, fill);
+    p.rect_filled(r, 7, fill);
     if !primary || !enabled {
-        outline(p, r, 2, if hover { ACCENT } else { BORDER }, 1.);
+        outline(p, r, 7, if hover { ACCENT } else { BORDER }, 1.);
     }
     if resp.has_focus() {
         outline(p, r.expand(2.), 2, ACCENT, 1.);
@@ -634,7 +641,18 @@ impl HostsView {
                 // Keep all nav, folder, and child controls on one measured grid.
                 // A floating scrollbar must not shift rows as a branch expands.
                 let nav_width = (content.width() - 5.).max(60.);
-                ui.add_space(if compact { 8. } else { 24. });
+                ui.add_space(if compact { 8. } else { 20. });
+                if self.switchable && !compact {
+                    let strap = ui.allocate_space(vec2(nav_width, 22.)).1;
+                    text(
+                        ui.painter(),
+                        col(strap, 10., nav_width - 10.),
+                        "CONNECTIONS",
+                        FontId::proportional(11.),
+                        MUTED,
+                    );
+                    ui.add_space(5.);
+                }
                 let starred = hosts.iter().filter(|h| h.starred).count();
                 let segmented = compact.then(|| ui.allocate_space(vec2(nav_width, 34.)).1);
                 for (index, (title, glyph, filter, count)) in [
@@ -1602,7 +1620,11 @@ impl HostsView {
         let bounds = ui.available_rect_before_wrap();
         let viewport = ui.ctx().content_rect().width();
         let short = bounds.height() < 520.;
-        let inspect = bounds.width() >= 1040. && bounds.height() >= 548. && !hosts.is_empty();
+        let inspect = !self.cards
+            && !self.switchable
+            && bounds.width() >= 1040.
+            && bounds.height() >= 548.
+            && !hosts.is_empty();
         let card = col(bounds, bounds.width() - 280., 280.);
         let table = if inspect {
             col(bounds, 0., bounds.width() - 280.)
@@ -1628,7 +1650,9 @@ impl HostsView {
         text(
             &p,
             col(head, 0., 149_f32.min(r.width() - add_width - 5.)),
-            if r.width() > 465. {
+            if self.switchable {
+                "Hosts"
+            } else if r.width() > 465. {
                 "Inventory"
             } else {
                 "Hosts"
@@ -1648,7 +1672,49 @@ impl HostsView {
         {
             action = Some(HostAction::NewHost);
         }
-        let search = band(r, if short { 60. } else { 96. }, CONTROL);
+        let search_line = band(r, if short { 60. } else { 96. }, CONTROL);
+        let mut search = search_line;
+        if self.switchable {
+            let switch_width = if search_line.width() < 370. {
+                78.
+            } else {
+                135.
+            };
+            let x = search_line.width() - switch_width;
+            let controls = col(search_line, x, switch_width);
+            search = col(search_line, 0., x - 10.);
+            let mut toggle = None;
+            if switch_width > 100. {
+                let w = switch_width / 2. - 2.;
+                for (i, label, cards) in [(0, "Cards", true), (1, "List", false)] {
+                    let resp = button(
+                        ui,
+                        col(controls, i as f32 * (w + 4.), w),
+                        label,
+                        None,
+                        self.cards == cards,
+                        true,
+                    );
+                    if resp.clicked() && self.cards != cards {
+                        toggle = Some((cards, resp));
+                    }
+                }
+            } else {
+                let other = if self.cards { "List" } else { "Cards" };
+                let resp = button(ui, controls, other, None, false, true)
+                    .on_hover_text("Switch catalogue layout");
+                if resp.clicked() {
+                    toggle = Some((!self.cards, resp));
+                }
+            }
+            if let Some((cards, resp)) = toggle {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                resp.surrender_focus();
+                self.cards = cards;
+                self.offset = 0.;
+                self.last_index = None;
+            }
+        }
         // This scope is disabled for sheets, prompts and the command menu.
         // Never install a global shortcut: Ctrl+F belongs to a focused PTY.
         let unlocked =
@@ -1672,9 +1738,25 @@ impl HostsView {
             self.last_index = None;
             self.key_selection = false;
         }
+        let shortcuts = self.cards && !short && r.width() >= 710. && !self.groups.is_empty();
+        if shortcuts
+            && let Some(filter) =
+                gallery::group_shelf(ui, band(r, 155., 42.), &self.groups, &self.filter)
+        {
+            self.filter = filter;
+            self.last_index = None;
+            self.key_selection = false;
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+        }
         let header = band(
             r,
-            if short { 110. } else { 156. },
+            if short {
+                110.
+            } else if shortcuts {
+                210.
+            } else {
+                156.
+            },
             if short { 32. } else { 48. },
         );
         let rows = self.visible(hosts);
@@ -1690,7 +1772,7 @@ impl HostsView {
         );
         if rows.is_empty() {
             let empty = Rect::from_min_max(header.min, bounds.max - vec2(padding, 8.));
-            if empty.height() > 310. && empty.width() > 420. {
+            if !self.switchable && empty.height() > 310. && empty.width() > 420. {
                 let art = Rect::from_center_size(empty.center() - vec2(0., 130.), vec2(225., 85.));
                 landscape(&p, art, "mars");
             }
@@ -1746,20 +1828,43 @@ impl HostsView {
             },
         );
         let plate = band(shelf, 0., header.height());
-        for (cell, title) in columns(header, viewport).into_iter().zip([
-            "Alias",
-            "Address",
-            "User",
-            "Port",
-            "Group",
-            "Last used",
-        ]) {
-            text(&p, cell, title, FontId::monospace(12.), MUTED);
+        if self.cards {
+            let catalog = match &self.filter {
+                Filter::All => "All connections",
+                Filter::Starred => "Starred",
+                Filter::Recent => "Recent",
+                Filter::Group(name) if name.is_empty() => "Ungrouped",
+                Filter::Group(name) => name,
+            };
+            text(
+                &p,
+                col(header, 0., header.width()),
+                catalog,
+                crate::typography::title(ui.ctx(), if short { 16. } else { 18. }),
+                TEXT,
+            );
+        } else {
+            for (cell, title) in columns(header, viewport).into_iter().zip([
+                "Alias",
+                "Address",
+                "User",
+                "Port",
+                "Group",
+                "Last used",
+            ]) {
+                text(&p, cell, title, FontId::monospace(12.), MUTED);
+            }
+            p.hline(header.x_range(), header.bottom(), (1., BORDER));
         }
-        p.hline(header.x_range(), header.bottom(), (1., BORDER));
         let area = Rect::from_min_max(plate.left_bottom(), shelf.max);
+        let gallery = self
+            .cards
+            .then(|| gallery::Gallery::new((area.width() - 15.).max(190.), short));
+        let stride = gallery.as_ref().map_or(1, |g| g.columns);
         // At the minimum window height, keep two complete choices visible.
-        let row_height = (area.height() / 2.).clamp(42., ROW);
+        let row_height = gallery
+            .as_ref()
+            .map_or_else(|| (area.height() / 2.).clamp(42., ROW), |g| g.height);
         let mut current = rows
             .iter()
             .position(|h| self.selected() == Some(&h.id))
@@ -1774,14 +1879,16 @@ impl HostsView {
         if allow_keys {
             let page = ((area.height() / row_height).floor() as isize - 1).max(1);
             for (key, delta) in [
-                (Key::ArrowDown, 1isize),
-                (Key::ArrowUp, -1),
-                (Key::PageDown, page),
-                (Key::PageUp, -page),
+                (Key::ArrowDown, stride as isize),
+                (Key::ArrowUp, -(stride as isize)),
+                (Key::ArrowLeft, if self.cards { -1 } else { 0 }),
+                (Key::ArrowRight, if self.cards { 1 } else { 0 }),
+                (Key::PageDown, page * stride as isize),
+                (Key::PageUp, -page * stride as isize),
                 (Key::Home, -(rows.len() as isize)),
                 (Key::End, rows.len() as isize),
             ] {
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                if delta != 0 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
                     current = current.saturating_add_signed(delta).min(rows.len() - 1);
                     self.selected = Some(rows[current].id.clone());
                     self.key_selection = true;
@@ -1808,42 +1915,73 @@ impl HostsView {
             body.shrink_clip_rect(area);
             body.spacing_mut().item_spacing.y = 0.;
             let mut scroll = egui::ScrollArea::vertical()
-                .id_salt("host-scroll")
+                .id_salt(("host-scroll", self.cards))
                 .auto_shrink([false, false]);
             if jump {
-                let y = (current as f32) * row_height;
+                let y = gallery
+                    .as_ref()
+                    .map_or(current as f32 * row_height, |g| g.y_for(current));
                 let visible = area.height();
+                let reveal_height = gallery.as_ref().map_or(row_height, |g| g.height - g.gap_y);
                 if y < self.offset {
                     scroll = scroll.vertical_scroll_offset(y);
-                } else if y + row_height > self.offset + visible {
-                    scroll = scroll.vertical_scroll_offset((y + row_height - visible).max(0.));
+                } else if y + reveal_height > self.offset + visible {
+                    scroll = scroll.vertical_scroll_offset((y + reveal_height - visible).max(0.));
                 }
             }
-            let result = scroll.show_rows(&mut body, row_height, rows.len(), |ui, range| {
-                for i in range {
-                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), row_height));
-                    if !ui.is_rect_visible(row) {
-                        continue;
+            let result = if let Some(grid) = gallery {
+                scroll.show_rows(&mut body, row_height, grid.rows(rows.len()), |ui, range| {
+                    for line in range {
+                        let (_, row) = ui.allocate_space(vec2(ui.available_width(), row_height));
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        let (start, end) = grid.row_span(line, rows.len());
+                        let (pick, act) = grid.lane(
+                            ui,
+                            row,
+                            &rows[start..end],
+                            start,
+                            (current, self.key_selection),
+                            now,
+                        );
+                        if let Some(i) = pick {
+                            current = i;
+                            self.key_selection = false;
+                            self.selected = Some(rows[i].id.clone());
+                        }
+                        if act.is_some() {
+                            action = act;
+                        }
                     }
-                    let (picked, act) = table_row(
-                        ui,
-                        &mut self.motion,
-                        row.shrink2(vec2(6., 0.)),
-                        rows[i],
-                        i == current,
-                        self.key_selection,
-                        now,
-                    );
-                    if picked {
-                        current = i;
-                        self.key_selection = false;
-                        self.selected = Some(rows[i].id.clone());
+                })
+            } else {
+                scroll.show_rows(&mut body, row_height, rows.len(), |ui, range| {
+                    for i in range {
+                        let (_, row) = ui.allocate_space(vec2(ui.available_width(), row_height));
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        let (picked, act) = table_row(
+                            ui,
+                            &mut self.motion,
+                            row.shrink2(vec2(6., 0.)),
+                            rows[i],
+                            i == current,
+                            self.key_selection,
+                            now,
+                        );
+                        if picked {
+                            current = i;
+                            self.key_selection = false;
+                            self.selected = Some(rows[i].id.clone());
+                        }
+                        if act.is_some() {
+                            action = act;
+                        }
                     }
-                    if act.is_some() {
-                        action = act;
-                    }
-                }
-            });
+                })
+            };
             self.offset = result.state.offset.y;
         }
         self.last_index = Some(current);
@@ -1874,6 +2012,23 @@ mod tests {
             .into_iter()
             .map(|h| h.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn cards_list_switch_does_not_connect_or_reset_search() {
+        let rows = [host("first", "Lab", None), host("second", "Lab", None)];
+        let mut s = Screen::default();
+        s.view.start_in_gallery(true);
+        s.view.search = "lab".into();
+        s.view.select("second");
+        s.frame(950., &rows, vec![]);
+        assert!(s.has("first") && s.has("second"));
+        let list = s.point("List");
+        assert_eq!(s.click(&rows, list), None);
+        s.frame(950., &rows, vec![]);
+        assert!(!s.view.cards);
+        assert_eq!(s.view.search, "lab");
+        assert_eq!(s.view.selected(), Some("second"));
     }
 
     #[test]
@@ -2561,3 +2716,5 @@ mod tests {
         }
     }
 }
+
+mod gallery;

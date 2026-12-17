@@ -57,6 +57,8 @@ fn main() -> eframe::Result<()> {
             } else {
                 Mars::new()
             };
+            let list = std::env::var_os("MARS_SSH_HOST_VIEW").is_some_and(|s| s == "list");
+            app.configure_catalog(!list);
             if demo {
                 app.screen = Screen::Terminal;
                 app.panes
@@ -75,6 +77,7 @@ mod hosts_view;
 mod motion;
 mod picker;
 mod typography;
+mod workspace_view;
 
 #[derive(Clone, Copy)]
 struct PaneView {

@@ -757,3 +757,21 @@ fn password_editor_masks_clears_and_saves_only_a_random_reference() {
     assert!(encoded.contains("credential_id = "));
     assert!(!encoded.contains("password = "));
 }
+
+#[test]
+fn focus_workspace_keeps_both_sessions_and_restores_split() {
+    let mut d = Desktop::new();
+    d.demo();
+    d.split(Axis::Horizontal);
+    d.app.panes.get_mut(&2).unwrap().start_demo(&d.ctx);
+    d.paint(vec![]);
+    let count = d.app.panes.len();
+    let pointer = d.app.panes[&1].session.as_ref().is_some();
+    assert!(pointer);
+    d.click("Focus mode", 0);
+    assert_eq!(d.app.panes.len(), count);
+    assert!(d.app.panes[&1].session.is_some() && d.app.panes[&2].session.is_some());
+    d.click("Split view", 0);
+    assert_eq!(d.app.panes.len(), count);
+    assert!(d.app.panes[&1].session.is_some() && d.app.panes[&2].session.is_some());
+}

@@ -2,21 +2,21 @@
 use eframe::egui::{self, Color32, Rect, Ui, emath::GuiRounding};
 
 /// Recesses between panes, library surface, raised headers and pinned controls.
-pub const WELL: Color32 = Color32::from_rgb(0x08, 0x0A, 0x09);
-pub const SURFACE: Color32 = Color32::from_rgb(0x15, 0x19, 0x17);
-pub const RAISED: Color32 = Color32::from_rgb(0x22, 0x29, 0x25);
-pub const BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x10);
-pub const PANEL: Color32 = Color32::from_rgb(0x19, 0x1E, 0x1B);
-pub const BORDER: Color32 = Color32::from_rgb(0x38, 0x40, 0x38);
-pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xEC, 0xE1);
-pub const MUTED: Color32 = Color32::from_rgb(0xA2, 0xAC, 0x9F);
-pub const ACCENT: Color32 = Color32::from_rgb(0xC1, 0xE9, 0x93);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(0x14, 0x21, 0x11);
-pub const CONNECTED: Color32 = Color32::from_rgb(0xA7, 0xE8, 0xBA);
-pub const HOVER: Color32 = Color32::from_rgb(0x26, 0x2F, 0x27);
-pub const SELECTED: Color32 = Color32::from_rgb(0x2C, 0x3C, 0x28);
-pub const ERROR: Color32 = Color32::from_rgb(0xFA, 0x9F, 0x93);
-pub const STARRED: Color32 = Color32::from_rgb(0xE8, 0xBB, 0x7E);
+pub const WELL: Color32 = Color32::from_rgb(0x0C, 0x11, 0x19);
+pub const SURFACE: Color32 = Color32::from_rgb(0x19, 0x24, 0x32);
+pub const RAISED: Color32 = Color32::from_rgb(0x26, 0x36, 0x46);
+pub const BG: Color32 = Color32::from_rgb(0x12, 0x1B, 0x26);
+pub const PANEL: Color32 = Color32::from_rgb(0x15, 0x1F, 0x2C);
+pub const BORDER: Color32 = Color32::from_rgb(0x30, 0x41, 0x50);
+pub const TEXT: Color32 = Color32::from_rgb(0xEC, 0xF2, 0xF3);
+pub const MUTED: Color32 = Color32::from_rgb(0xA3, 0xB4, 0xC2);
+pub const ACCENT: Color32 = Color32::from_rgb(0x7D, 0xE2, 0xBC);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x10, 0x23, 0x21);
+pub const CONNECTED: Color32 = Color32::from_rgb(0x8B, 0xE9, 0xB4);
+pub const HOVER: Color32 = Color32::from_rgb(0x24, 0x34, 0x43);
+pub const SELECTED: Color32 = Color32::from_rgb(0x1E, 0x39, 0x45);
+pub const ERROR: Color32 = Color32::from_rgb(0xF8, 0x9E, 0xA4);
+pub const STARRED: Color32 = Color32::from_rgb(0xEF, 0xBE, 0x80);
 pub const WARN: Color32 = ACCENT;
 
 pub fn apply_theme(ctx: &egui::Context) {
@@ -31,8 +31,8 @@ pub fn apply_theme(ctx: &egui::Context) {
                 .insert(key, egui::FontId::proportional(14.5));
         }
         let v = &mut style.visuals;
-        v.window_corner_radius = 3.into();
-        v.menu_corner_radius = 3.into();
+        v.window_corner_radius = 12.into();
+        v.menu_corner_radius = 9.into();
         v.panel_fill = BG;
         v.window_fill = PANEL;
         v.window_stroke = egui::Stroke::new(1_f32, BORDER);
@@ -58,7 +58,7 @@ pub fn apply_theme(ctx: &egui::Context) {
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;
             widget.fg_stroke.color = ink;
-            widget.corner_radius = 2.into();
+            widget.corner_radius = 7.into();
             widget.expansion = 0.;
         }
         w.inactive.bg_stroke = egui::Stroke::NONE;

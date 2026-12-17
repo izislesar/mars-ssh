@@ -11,6 +11,21 @@ Instant typing is an explicit pane-local single-line draft. It sends Unicode tex
 Each pane has a reconnect toggle (off by default). Explicit disconnect and clean exit do not reconnect. Abrupt exits on a verified session can schedule bounded retries with backoff and cancellation. All such attempts create a fresh PTY; no input is resent and server state is not restored.
 The terminal is the focus visually: a dark inset work surface and a per-pane connection strip; no unrelated UI. Native Wayland/X11 where verifiable.
 
+## 0.5 catalogue and workspace
+
+The gallery renderer is a child module of HostsView. It virtualizes lines of
+fixed-height cards, computes one responsive column grid and shares filtering,
+selection, search, group commands and keyboard ownership with the list view.
+View switching uses distinct scroll IDs and retains the selection by stable ID.
+The minimum viewport gets compact cards and a separately toggled host tree.
+
+Workspace view is separate from the pane tree. Focus mode draws only the
+active pane and provides a rail (horizontal on compact windows) over a
+snapshot of stable pane IDs. Navigation produces a pane intent, not another
+session. Split mode keeps the original divider tree and drop targets. An
+explicit split command returns from Focus to Split so the new panel is visible.
+No change to the SSH execution layer, keyring, credentials, or Alacritty history.
+
 ## 0.4 workspace surfaces
 
 Use dark moss surfaces #0E1110 / #151917 and bone lettering #EDECE1.
